@@ -1,0 +1,47 @@
+# FNPH1 Control · 散热与功耗控制台
+
+适用于 FEVM FNPH1 的原生 x64 Windows 应用。双击 `FNPH1-Fan.exe`，同意 Windows 管理员提示即可读取风扇转速、CPU 温度和封装功耗。界面每秒更新，图表显示最近一分钟。启动时仅监测。风扇与功耗分别应用、分别恢复。可用 Tab 切换控件，用方向键微调滑块，用空格按下按钮。
+
+[下载最新版 Windows x64 EXE](https://github.com/kobolingfeng/fnph1-control/releases/latest/download/FNPH1-Fan.exe) · [所有版本](https://github.com/kobolingfeng/fnph1-control/releases) · [设置界面](docs/images/settings.png)
+
+![FNPH1 控制台实机界面](docs/images/dashboard.png)
+
+已在 FEVM FNPH1（Intel Core Ultra X7 358H，BIOS 1.08）上验证传感器读取、手动调速和功耗限额回读。风扇接口与机型固件有关。
+
+## 风扇
+
+选择 30% 至 100% 的目标占空比，点击“应用转速”。上方显示实测 RPM。动画按实测 RPM 连续变速，在本机常用的 2500 至 3600 RPM 区间拉开视觉速度。橙色叶尖每绕一圈代表一次画面旋转，加速时叶尖拖影变长，减速时变短。转速为零或读数中断时停转，窗口最小化时暂停绘制。“恢复自动”将风扇交回固件。手动期间 CPU 温度达到 90 °C、监测失败或连续 5 秒读到零转速时，控制器会尝试恢复自动。
+
+![两档实测 RPM 对应的风扇动画](docs/images/fan-rpm.gif)
+
+## CPU 封装功耗
+
+功耗来自 Windows 的 Intel RAPL 封装传感器，涵盖处理器封装内的计算与图形等单元。数值是采样区间平均值。在“处理器功耗”中点选“持续 PL1”“短时 PL2”或“免驱调频”。调整滑块并点击“应用功耗”，图上的虚线表示当前选中模式的设定值。轻载时，实际功耗可以低于目标。
+
+- **免驱软件调频**。可设置 10 至 50 W。应用复制当前 Windows 电源方案，根据实测瓦数调节三个处理器效率类别的频率上限。原方案中已有的频率限制继续有效。短时功耗可以超过目标，GPU 等负载也可能使 CPU 调频无法达到所选瓦数。界面显示当前调节上限。
+- **可选 PawnIO 硬件限额**。系统安装 PawnIO 后，应用会加载其官方签名 IntelMSR 模块。硬件模式分别编辑持续上限 PL1 和短时上限 PL2，逐次读回，界面列出两者的寄存器值。每次只更新所选上限的瓦数与启用位，保留时间窗和其他位。降低两项时先降 PL1，升高两项时先升 PL2。设置范围为 10 至 50 W，已启用的 PL1 不能高于 PL2。只降低 PL1 时，短时功耗仍可能达到 PL2。固件锁定时，仍可选择免驱调频。安装驱动后也可手动选择免驱模式。[PawnIO 官方网站](https://pawnio.eu/) · [官方模块 0.2.12](https://github.com/namazso/PawnIO.Modules/blob/0.2.12/IntelMSR.p)
+- **恢复**。点击“恢复系统”或“恢复原值”，或正常退出，会还原本次应用前的设置。用户在其他工具里主动切换电源方案或改动硬件限额时，应用优先保留外部选择。软件调频使用的临时方案会在释放时删除。
+
+后台控制进程由同一个 EXE 启动。主窗口意外退出时，它会尝试释放风扇和功耗设置。强制结束整个进程树会中断清理。软件调频可在下次打开时恢复原方案。硬件 PL1、PL2 的原值由运行中的控制进程保存，风扇支持重新打开后点击“恢复自动”。
+
+
+![实测功耗与温度驱动的图形效果](docs/images/instruments.gif)
+
+## 设置
+
+点击主窗口右上角的“设置”。两个开关即时生效。
+
+- **图形动画**默认开启。风扇转速驱动扇叶，实测 CPU 封装瓦数控制芯片内点亮的单元和走线电流，CPU 温度控制散热片颜色和热流。关闭后仪表按采样更新，扇叶、电流与热流停止运动。选项保存在当前用户的 Windows 注册表。
+- **开机自启**默认关闭。开启后，当前账户登录 Windows 时会以监测模式打开控制台，调速和功耗设置仍需手动应用。应用将已启用的 EXE 复制到 Program Files 的专用目录，并注册仅针对该账户的交互式登录任务。关闭开关会移除任务；若副本仍在运行，该次可能保留副本文件。更换新版 EXE 后，在新版里关闭再打开开关即可更新自启副本。登录触发器采用 Windows 任务计划程序。[Microsoft 登录触发器说明](https://learn.microsoft.com/en-us/windows/win32/taskschd/logontrigger-userid)
+
+## 编译
+
+1. 解压 [LLVM-MinGW 的 Windows x64 UCRT 工具链](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261117)。
+2. 把工具链的 `bin` 目录加入当前命令行的 `PATH`。
+3. 在源码目录运行 `build.cmd`，即可生成单个 `FNPH1-Fan.exe`。保留 `pawnio` 子目录，以便资源编译器嵌入签名模块。
+
+应用使用 Win32、GDI、WMI、PDH 和 Windows 电源管理 API。界面先打开，采样和硬件连接在后台进行。源码包的 `pawnio` 目录包含上游签名模块、对应版本源码和 LGPL-2.1-or-later 许可证。驱动和 PawnIOLib 由官方安装程序提供，应用按需加载。
+
+## 开源许可
+
+应用原创代码与界面资源采用 **GNU GPL 第 3 版（GPL-3.0-only）**。内置的 PawnIO IntelMSR 模块保留上游的 LGPL-2.1-or-later 许可证。[GPL-3.0 正文](LICENSE) · [第三方组件与对应源码](THIRD-PARTY-NOTICES.md)

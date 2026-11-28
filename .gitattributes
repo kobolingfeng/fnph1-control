@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bin binary
+*.ico binary
+*.zip binary
+*.png binary
+*.gif binary
+fan.manifest -text
+pawnio/COPYING -text
