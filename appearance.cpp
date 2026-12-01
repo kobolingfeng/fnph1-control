@@ -390,6 +390,7 @@ static void metric(const DRAWITEMSTRUCT& it,const wchar_t* value){
     RECT b={x+number.cx+gap,px(unitY),r.right+px(1),r.bottom};
     words(dc,unit,b,Unit,watts||id==ID_TGT?orange:muted);
 }
+static int displayedCore=-1;
 bool control(const DRAWITEMSTRUCT& it){
     if(it.CtlID==ID_CHIP||it.CtlID==ID_SINK){instrument(it);return true;}
     if(it.CtlID==ID_ROTOR){
@@ -405,6 +406,9 @@ bool control(const DRAWITEMSTRUCT& it){
     HDC dc=it.hDC;const RECT r=it.rcItem;
     bool segment=it.CtlID>=ID_MODE_SOFTWARE&&it.CtlID<=ID_MODE_PL2;
     bool selected=segment&&static_cast<int>(it.CtlID)==ID_MODE_SOFTWARE+mode;
+    if (it.CtlID>=ID_CORE_DEFAULT && it.CtlID<=ID_CORE_EFFICIENCY) {
+        segment=true; selected=static_cast<int>(it.CtlID)==ID_CORE_DEFAULT+displayedCore;
+    }
     bool disabled=it.itemState&ODS_DISABLED,held=it.itemState&ODS_SELECTED,hot=it.hwndItem==hovered;
     bool primary=it.CtlID==ID_APPLY||it.CtlID==ID_WAPPLY,power=it.CtlID==ID_WAPPLY;
     int w=MulDiv(r.right,96,scale),h=MulDiv(r.bottom,96,scale);
@@ -478,7 +482,7 @@ static LRESULT CALLBACK toggleFace(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,
     fill(dc,r,canvas);plate(dc,0,0,width,63,7,panel,edge);
     fill(dc,box(0,13,3,36),on&&active?orange:edge);
     words(dc,login?L"开机自启":L"图形动画",box(16,6,width-110,26),Body,active?white:dim);
-    words(dc,login?L"登录 Windows 后打开控制台":L"风扇、芯片电流与散热片热流",box(16,33,width-120,22),Small,muted);
+    words(dc,login?L"登录后在托盘恢复已应用的设置":L"风扇、芯片电流与散热片热流",box(16,33,width-120,22),Small,muted);
     int x=width-59;
     COLORREF rail=active&&on?RGB(136,72,45):inset;
     plate(dc,x,21,43,22,4,rail,on&&active?orange:edge);
@@ -491,12 +495,25 @@ static void preferenceError(HWND dlg,HRESULT hr){
     wchar_t msg[96];wsprintfW(msg,L"未能更改设置（%08X），请重试。",static_cast<unsigned>(hr));
     SetDlgItemTextW(dlg,ID_PREFSTATUS,msg);
 }
+static void updateCoreControls(HWND dlg) {
+    HWND owner=GetWindow(dlg,GW_OWNER);
+    int current=static_cast<int>(SendMessageW(owner,WM_CORE_STATE,0,0));
+    if (current==displayedCore) return;
+    displayedCore=current;
+    for (int i=ID_CORE_DEFAULT;i<=ID_CORE_EFFICIENCY;++i) {
+        HWND button=GetDlgItem(dlg,i);
+        EnableWindow(button,current>=0); InvalidateRect(button,nullptr,FALSE);
+    }
+    SetDlgItemTextW(dlg,ID_CORE_LABEL,current==-1 ? L"核心调度  ·  此设备当前不可用" : L"核心调度  ·  Windows 线程偏好");
+    DWORD e=static_cast<DWORD>(SendMessageW(owner,WM_CORE_STATE,1,0));
+    if (e && current>=0) preferenceError(dlg,HRESULT_FROM_WIN32(e));
+}
 static INT_PTR CALLBACK settingsDialog(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
     case WM_INITDIALOG:{
-        RECT border={0,0,px(414),px(274)};AdjustWindowRectExForDpi(&border,GetWindowLongW(dlg,GWL_STYLE),FALSE,GetWindowLongW(dlg,GWL_EXSTYLE),GetDpiForWindow(dlg));
+        RECT border={0,0,px(414),px(348)};AdjustWindowRectExForDpi(&border,GetWindowLongW(dlg,GWL_STYLE),FALSE,GetWindowLongW(dlg,GWL_EXSTYLE),GetDpiForWindow(dlg));
         int width=border.right-border.left,height=border.bottom-border.top;
-        HWND owner=GetParent(dlg);RECT parent;GetWindowRect(owner,&parent);
+        HWND owner=GetWindow(dlg,GW_OWNER);RECT parent;GetWindowRect(owner,&parent);
         MONITORINFO mi={sizeof(mi),{},{},0};GetMonitorInfoW(MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST),&mi);
         RECT visible;
         if(IsIconic(owner)||!IntersectRect(&visible,&parent,&mi.rcWork))parent=mi.rcWork;
@@ -509,16 +526,20 @@ static INT_PTR CALLBACK settingsDialog(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
         BOOL dark=TRUE;DwmSetWindowAttribute(dlg,20,&dark,sizeof(dark));DwmSetWindowAttribute(dlg,35,&canvas,sizeof(canvas));
         struct Row{int id,x,y,w,h;const wchar_t* name;};
         Row rows[]={{ID_EFFECTS,20,59,374,63,L"图形动画"},{ID_STARTUP,20,130,374,63,L"开机自启"},
-                    {ID_PREFSTATUS,21,201,372,20,L""},{IDOK,290,229,104,30,L"完成"}};
+                    {ID_CORE_LABEL,21,198,372,24,L"核心调度  ·  Windows 线程偏好"},
+                    {ID_CORE_DEFAULT,20,226,122,32,L"跟随系统"},{ID_CORE_PERFORMANCE,145,226,123,32,L"优先性能核"},
+                    {ID_CORE_EFFICIENCY,271,226,123,32,L"优先能效核"},
+                    {ID_PREFSTATUS,21,271,372,21,L""},{IDOK,290,303,104,30,L"完成"}};
         for(auto& row:rows){
             bool toggle=row.id==ID_EFFECTS||row.id==ID_STARTUP;
-            bool label=row.id==ID_PREFSTATUS;
+            bool label=row.id==ID_PREFSTATUS||row.id==ID_CORE_LABEL;
             DWORD style=WS_CHILD|WS_VISIBLE|(label?SS_CENTERIMAGE:WS_TABSTOP|(toggle?BS_AUTOCHECKBOX:BS_OWNERDRAW));
             HWND c=CreateWindowExW(0,label?L"Static":L"Button",row.name,style,px(row.x),px(row.y),px(row.w),px(row.h),dlg,(HMENU)(INT_PTR)row.id,GetModuleHandleW(nullptr),nullptr);
             SendMessageW(c,WM_SETFONT,(WPARAM)fonts[Small],FALSE);
             if(toggle)SetWindowSubclass(c,toggleFace,1,0);
             else if(!label)SetWindowSubclass(c,interact,1,0);
         }
+        displayedCore=-3; updateCoreControls(dlg); SetTimer(dlg,1,250,nullptr);
         CheckDlgButton(dlg,ID_EFFECTS,effects?BST_CHECKED:BST_UNCHECKED);
         HRESULT hr=preferences::startup(-1,loginEnabled);
         if(FAILED(hr)){EnableWindow(GetDlgItem(dlg,ID_STARTUP),FALSE);preferenceError(dlg,hr);}
@@ -529,11 +550,15 @@ static INT_PTR CALLBACK settingsDialog(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
         int id=LOWORD(wp);
         if(id==IDCANCEL||id==IDOK){EndDialog(dlg,id);return TRUE;}
         if(HIWORD(wp)!=BN_CLICKED)return FALSE;
+        if(id>=ID_CORE_DEFAULT && id<=ID_CORE_EFFICIENCY){
+            SendMessageW(GetWindow(dlg,GW_OWNER),WM_CORE_SET,id-ID_CORE_DEFAULT,0);
+            SetDlgItemTextW(dlg,ID_PREFSTATUS,L""); updateCoreControls(dlg); return TRUE;
+        }
         if(id==ID_EFFECTS){
             bool on=IsDlgButtonChecked(dlg,id)==BST_CHECKED;
             LONG e=preferences::saveAnimations(on);
             if(e){CheckDlgButton(dlg,id,effects?BST_CHECKED:BST_UNCHECKED);preferenceError(dlg,HRESULT_FROM_WIN32(e));}
-            else{applyEffects(GetParent(dlg),on);SetDlgItemTextW(dlg,ID_PREFSTATUS,on?L"图形动画已开启。":L"动画已关闭，实时读数继续更新。");}
+            else{applyEffects(GetWindow(dlg,GW_OWNER),on);SetDlgItemTextW(dlg,ID_PREFSTATUS,on?L"图形动画已开启。":L"动画已关闭，实时读数继续更新。");}
             return TRUE;
         }
         if(id==ID_STARTUP){
@@ -541,17 +566,18 @@ static INT_PTR CALLBACK settingsDialog(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
             HRESULT hr=preferences::startup(on?1:0,loginEnabled);
             CheckDlgButton(dlg,id,loginEnabled?BST_CHECKED:BST_UNCHECKED);
             if(FAILED(hr))preferenceError(dlg,hr);
-            else SetDlgItemTextW(dlg,ID_PREFSTATUS,loginEnabled?L"已启用，下次登录时自动打开。":L"开机自启已关闭。");
+            else SetDlgItemTextW(dlg,ID_PREFSTATUS,loginEnabled?L"已启用，下次登录时在后台恢复设置。":L"开机自启已关闭。");
             return TRUE;
         }
         return FALSE;
     }
+    case WM_TIMER: updateCoreControls(dlg); return TRUE;
     case WM_CLOSE:EndDialog(dlg,IDCANCEL);return TRUE;
     case WM_ERASEBKGND:case WM_PAINT:{
         PAINTSTRUCT ps{};HDC dc=msg==WM_PAINT?BeginPaint(dlg,&ps):reinterpret_cast<HDC>(wp);
         RECT r;GetClientRect(dlg,&r);fill(dc,r,canvas);
         fill(dc,box(20,20,3,23),orange);words(dc,L"偏好设置",box(33,11,230,40),Section,white);
-        line(dc,20,223,394,223,edge);
+        line(dc,20,297,394,297,edge);
         if(msg==WM_PAINT)EndPaint(dlg,&ps);
         return TRUE;
     }

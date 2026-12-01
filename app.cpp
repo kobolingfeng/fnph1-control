@@ -1,5 +1,7 @@
 #include <windows.h>
 #include <commctrl.h>
+#include <shellapi.h>
+#include "preferences.h"
 #include "firmware.h"
 #include "power.h"
 #include "appearance.h"
@@ -7,7 +9,7 @@
 
 // The controller owns the hardware session. Broken command pipe = GUI exited,
 // including a forced close. Only explicit commands change the hardware.
-enum Action { Release = -1, Close = -2, SleepRelease = -3, PowerBase = 1000, ModeBase = 2000 };
+enum Action { Release = -1, Close = -2, SleepRelease = -3, Wake = -4, Ack = -5, PowerBase = 1000, ModeBase = 2000, CoreBase = 3000 };
 enum Notice { Watching, Applied, Automatic, Hot, Stalled, ReadError, WriteError, ReleaseError, Connecting };
 struct Command { int serial, value; };
 struct Snapshot {
@@ -15,6 +17,8 @@ struct Snapshot {
     Notice notice;
     HRESULT sensorError, actionError;
     PowerSample power;
+    DWORD saveError, restoreError;
+    bool savedPower;
 };
 static bool sendPacket(HANDLE pipe, const void* data, DWORD size) {
     DWORD n;
@@ -31,7 +35,54 @@ static bool releaseFan(Firmware& fw, Snapshot& s, Notice reason) {
     s.notice = reason;
     return true;
 }
-static int controller() {
+static bool applyFan(Firmware& fw, Snapshot& s, int duty) {
+    if (FAILED(s.sensorError)) { s.notice=ReadError; return false; }
+    if (s.temp >= HOT_C) { s.notice=Hot; return false; }
+    s.manual=duty; // Even a failed reply can follow a successful firmware write.
+    s.actionError=fw.setDuty(duty);
+    if (FAILED(s.actionError)) { releaseFan(fw,s,WriteError); return false; }
+    s.notice=Applied;
+    return true;
+}
+using preferences::Profile;
+static Profile activeProfile(const Snapshot& s, const PackagePower& power) {
+    return {s.manual, power.data.hardware ? 0 : power.data.target, power.wattsFor(false),
+            power.wattsFor(true), power.data.core};
+}
+static bool hasSettings(const Profile& p) {
+    return p.fan || p.software || p.pl1 || p.pl2 || p.core;
+}
+static void restoreReady(Profile& todo, Snapshot& s, Firmware& fw, PackagePower& power) {
+    if (FAILED(s.sensorError)) return;
+    if (todo.fan && s.rpm>0) {
+        if (!applyFan(fw,s,todo.fan)) s.restoreError=ERROR_NOT_READY;
+        todo.fan=0;
+    }
+    if (todo.core && power.data.hybrid) {
+        power.setCore(todo.core);
+        if (power.data.coreError) s.restoreError=power.data.coreError;
+        todo.core=0;
+    }
+    if (todo.software && power.data.mw>=0) {
+        power.selectMode(0);
+        if (!power.data.error) power.set(todo.software);
+        if (power.data.error) s.restoreError=power.data.error;
+        todo.software=0;
+    }
+    if ((todo.pl1 || todo.pl2) && power.data.interfaceState==PackageLimit::Ready) {
+        // If the saved PL1 exceeds today's PL2, raise the ceiling first.
+        bool burst=todo.pl2 && todo.pl1 && power.data.pl2mw>=0 && todo.pl1*1000>power.data.pl2mw;
+        for (int i=0;i<2;++i,burst=!burst) {
+            int& watts=burst ? todo.pl2 : todo.pl1;
+            if (!watts) continue;
+            power.selectMode(burst ? 2 : 1);
+            if (!power.data.error) power.set(watts);
+            if (power.data.error) s.restoreError=power.data.error;
+            watts=0;
+        }
+    }
+}
+static int controller(bool login) {
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE), out = GetStdHandle(STD_OUTPUT_HANDLE);
     if (GetFileType(in) != FILE_TYPE_PIPE || GetFileType(out) != FILE_TYPE_PIPE) return 2;
     Snapshot s = {};
@@ -53,7 +104,10 @@ static int controller() {
     Firmware fw;
     PackagePower power;
     power.open();
-    bool connected = false;
+    Profile saved=preferences::loadProfile();
+    Profile todo=login ? saved : Profile{};
+    bool connected=false, suspended=false, outstanding=false;
+    ULONGLONG restoreUntil=GetTickCount64()+90000;
     ULONGLONG nextSample = 0, noTachSince = 0;
     for (;;) {
         DWORD available = 0;
@@ -61,6 +115,7 @@ static int controller() {
         bool command = available >= sizeof(Command);
         Command req = {};
         if (command && !getPacket(in, &req, sizeof(req))) break;
+        if (command && req.value==Ack) { outstanding=false; continue; }
         ULONGLONG now = GetTickCount64();
         if (!command && now < nextSample) { Sleep(150); continue; }
         if (!connected) {
@@ -72,38 +127,67 @@ static int controller() {
             s.sensorError = fw.sample(s.rpm, s.temp);
             if (s.notice == Connecting && SUCCEEDED(s.sensorError)) s.notice = Watching;
         }
-        power.poll();
+        if (!suspended && !(command && req.value==SleepRelease)) power.poll();
         ++s.sampleIndex;
         if (command) {
-            s.serial = req.serial;
-            s.actionError = S_OK;
-            if (req.value == Close || req.value == SleepRelease) {
-                power.set(0);
-                bool done = !s.manual || (connected && releaseFan(fw, s, Automatic));
-                if (req.value == Close && done && !power.data.owned) break;
-                if (!done) { s.notice = ReleaseError; if (!connected) s.actionError = s.sensorError; }
-            } else if (req.value>=ModeBase && req.value<=ModeBase+2) {
-                power.selectMode(req.value-ModeBase);
-            } else if (req.value == PowerBase) {
-                power.set(0);
-            } else if (req.value >= PowerBase + MIN_WATTS && req.value <= PowerBase + MAX_WATTS) {
-                if (connected && SUCCEEDED(s.sensorError)) power.set(req.value - PowerBase);
-                else power.data.error = ERROR_NOT_READY;
-            } else if (req.value == Release) {
-                if (connected) releaseFan(fw, s, Automatic);
-                else { s.notice = ReleaseError; s.actionError = s.sensorError; }
-            } else if (req.value >= MIN_DUTY && req.value <= 100) {
-                if (FAILED(s.sensorError)) s.notice = ReadError;
-                else if (s.temp >= HOT_C) s.notice = Hot;
-                else {
-                    s.manual = req.value; // A write can take effect even if its reply is lost.
-                    s.actionError = fw.setDuty(req.value);
-                    if (SUCCEEDED(s.actionError)) {
-                        s.notice = Applied;
-                        noTachSince = 0;
-                    } else releaseFan(fw, s, WriteError);
+            s.serial=req.serial;
+            s.actionError=S_OK;
+            bool save=false;
+            if (req.value==Close || req.value==SleepRelease) {
+                if (req.value==SleepRelease && !suspended) {
+                    Profile active=activeProfile(s,power);
+                    if (active.fan) todo.fan=active.fan;
+                    if (active.core) todo.core=active.core;
+                    if (active.software) todo.software=active.software;
+                    if (active.pl1>0) todo.pl1=active.pl1;
+                    if (active.pl2>0) todo.pl2=active.pl2;
+                    suspended=true;
                 }
+                power.releaseAll();
+                bool done=!s.manual || (connected && releaseFan(fw,s,Automatic));
+                if (req.value==Close && done && !power.ownsAnything()) break;
+                if (!done) { s.notice=ReleaseError; if (!connected) s.actionError=s.sensorError; }
+            } else if (req.value==Wake) {
+                if (suspended) { suspended=false; restoreUntil=now+90000; }
+            } else if (!suspended) {
+                s.restoreError=0;
+                if (req.value>=CoreBase && req.value<=CoreBase+2) {
+                    todo.core=0;
+                    power.setCore(req.value-CoreBase);
+                    if (!power.data.coreError) { saved.core=power.data.core; save=true; }
+                } else if (req.value>=ModeBase && req.value<=ModeBase+2) {
+                    bool hardware=power.data.hardware, wasOwned=power.data.owned;
+                    power.selectMode(req.value-ModeBase);
+                    todo.software=todo.pl1=todo.pl2=0;
+                    if (!power.data.error && wasOwned && hardware!=power.data.hardware) {
+                        saved.software=saved.pl1=saved.pl2=0; save=true;
+                    }
+                } else if (req.value==PowerBase ||
+                           (req.value>=PowerBase+MIN_WATTS && req.value<=PowerBase+MAX_WATTS)) {
+                    todo.software=todo.pl1=todo.pl2=0;
+                    if (req.value==PowerBase || (connected && SUCCEEDED(s.sensorError))) power.set(req.value-PowerBase);
+                    else power.data.error=ERROR_NOT_READY;
+                    if (!power.data.error) {
+                        Profile active=activeProfile(s,power);
+                        saved.software=active.software; saved.pl1=active.pl1; saved.pl2=active.pl2;
+                        save=true;
+                    }
+                } else if (req.value==Release) {
+                    todo.fan=0;
+                    if (connected && releaseFan(fw,s,Automatic)) { saved.fan=0; save=true; }
+                    else if (!connected) { s.notice=ReleaseError; s.actionError=s.sensorError; }
+                } else if (req.value>=MIN_DUTY && req.value<=100) {
+                    todo.fan=0;
+                    if (applyFan(fw,s,req.value)) {
+                        saved.fan=s.manual; save=true; noTachSince=0;
+                    }
+                }
+                if (save) s.saveError=preferences::saveProfile(saved);
             }
+        }
+        if (!suspended && hasSettings(todo)) {
+            restoreReady(todo,s,fw,power);
+            if (now>=restoreUntil && hasSettings(todo)) { s.restoreError=ERROR_NOT_READY; todo={}; }
         }
         if (s.manual) {
             if (s.rpm != 0) noTachSince = 0;
@@ -113,10 +197,18 @@ static int controller() {
             else if (s.temp >= HOT_C) why = Hot;
             else if (noTachSince && now - noTachSince >= 5000) why = Stalled;
             else if (s.notice == ReleaseError) why = Automatic;
-            if (why != Applied && connected) releaseFan(fw, s, why);
+            if (why != Applied && connected && releaseFan(fw, s, why)) {
+                saved.fan=0; s.saveError=preferences::saveProfile(saved);
+            }
         }
         s.power = power.data;
-        if (!sendPacket(out, &s, sizeof(s))) break;
+        s.savedPower=saved.software || saved.pl1 || saved.pl2;
+        // A stalled or hidden dashboard may stop reading indefinitely. One packet in
+        // flight keeps WriteFile nonblocking without tying the control loop to the UI.
+        if (!outstanding) {
+            if (!sendPacket(out,&s,sizeof(s))) break;
+            outstanding=true;
+        }
         if (FAILED(s.sensorError) && connected) { fw.close(); connected = false; }
         nextSample = now + (FAILED(s.sensorError) ? 2000 : 1000);
     }
@@ -126,15 +218,15 @@ static int controller() {
         if (connected && releaseFan(fw, s, Automatic)) break;
         fw.close(); connected = false; Sleep(300);
     }
-    for (int i=0; power.data.owned && i<4; ++i) {
-        if (!power.release()) break;
+    for (int i=0; power.ownsAnything() && i<4; ++i) {
+        if (!power.releaseAll()) break;
         Sleep(250);
     }
     power.close();
     fw.close();
     if (SUCCEEDED(com)) CoUninitialize();
     ReleaseMutex(lock); CloseHandle(lock);
-    return s.manual || power.data.owned ? 4 : 0;
+    return s.manual || power.ownsAnything() ? 4 : 0;
 }
 
 static HANDLE child, commands, updates;
@@ -142,9 +234,12 @@ static HWND window;
 static int wattsHistory[60];
 static Snapshot state;
 static int sequence, pending, history[60], historyUsed, historyPos;
-static bool closing, stopped;
+static bool closing, stopped, loginLaunch;
+static UINT taskbarCreated;
+static bool trayReady;
+static ULONGLONG lastTrayAttempt;
 static ULONGLONG lastUpdate, lastGraph;
-static int shownMode=-1;
+static int shownMode=-1, shownDuty=-1, shownTarget=-1;
 
 static bool startController() {
     SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
@@ -154,7 +249,8 @@ static bool startController() {
                  CreatePipe(&updates, &out, &sa, 0) &&
                  SetHandleInformation(updates, HANDLE_FLAG_INHERIT, 0);
     static wchar_t exe[32768];
-    wchar_t args[] = L"FNPH1-Fan.exe --controller";
+    wchar_t args[55];
+    lstrcpyW(args,loginLaunch ? L"FNPH1-Fan.exe --controller-login" : L"FNPH1-Fan.exe --controller");
     DWORD len = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
@@ -179,10 +275,10 @@ static void controls(bool valid) {
     EnableWindow(GetDlgItem(window, ID_SLIDER), allow && valid);
     EnableWindow(GetDlgItem(window, ID_APPLY), allow && valid && state.temp < HOT_C);
     EnableWindow(GetDlgItem(window, ID_AUTO), allow && (valid || state.manual));
-    bool powerOK = allow && valid && state.power.mw >= 0;
+    bool powerOK = allow && valid && (state.power.hardware ? state.power.interfaceState==PackageLimit::Ready : state.power.mw>=0);
     EnableWindow(GetDlgItem(window, ID_WSLIDER), powerOK);
     EnableWindow(GetDlgItem(window, ID_WAPPLY), powerOK);
-    EnableWindow(GetDlgItem(window, ID_WAUTO), allow && state.power.owned);
+    EnableWindow(GetDlgItem(window, ID_WAUTO), allow && (state.power.owned || state.savedPower));
     bool hardwareOK=state.power.interfaceState==PackageLimit::Ready;
     EnableWindow(GetDlgItem(window,ID_MODE_SOFTWARE),allow && valid);
     EnableWindow(GetDlgItem(window,ID_MODE_PL1),allow && valid && hardwareOK);
@@ -205,16 +301,24 @@ static void showState() {
     text(ID_WATTS,buf);
     if (closing || pending) return;
     int mode=state.power.hardware?(state.power.burst?2:1):0;
-    if(mode!=shownMode && state.sampleIndex) {
+    if (shownDuty!=state.manual && state.sampleIndex) {
+        shownDuty=state.manual;
+        if (shownDuty) {
+            SendDlgItemMessageW(window,ID_SLIDER,TBM_SETPOS,TRUE,shownDuty);
+            wsprintfW(buf,L"%d%%",shownDuty); text(ID_PERCENT,buf);
+        }
+    }
+    if((mode!=shownMode || (state.power.target && shownTarget!=state.power.target)) && state.sampleIndex) {
         shownMode=mode;
         appearance::selectMode(window,mode);
-        int initial=mode?(mode==2?state.power.pl2mw:state.power.pl1mw)/1000:25;
+        int initial=mode?(mode==2?state.power.pl2mw:state.power.pl1mw)/1000:(state.power.target ? state.power.target : 25);
         if(initial<MIN_WATTS)initial=MIN_WATTS;
         if(initial>MAX_WATTS)initial=MAX_WATTS;
         SendDlgItemMessageW(window,ID_WSLIDER,TBM_SETPOS,TRUE,initial);
         wsprintfW(buf,L"%d W",initial);text(ID_TGT,buf);
         InvalidateRect(GetDlgItem(window,ID_WSLIDER),nullptr,FALSE);
     }
+    shownTarget=state.power.target;
     if(mode)lstrcpyW(buf,mode==2?L"短时上限 PL2  ·  PawnIO":L"持续上限 PL1  ·  PawnIO");
     else if(state.power.interfaceState==PackageLimit::Locked)lstrcpyW(buf,L"软件调频  ·  硬件已锁定");
     else if(state.power.interfaceState==PackageLimit::Unavailable)lstrcpyW(buf,L"软件调频  ·  PawnIO 不可用");
@@ -222,9 +326,11 @@ static void showState() {
     text(ID_WHINT,buf);
     text(ID_WAUTO,mode?L"恢复原值":L"恢复系统");
     if (state.power.error == ERROR_CANCELLED) lstrcpyW(buf,L"已跟随新的系统电源方案。");
-    else if (state.power.error == static_cast<DWORD>(HRESULT_FROM_WIN32(ERROR_CANCELLED))) lstrcpyW(buf,L"外部已更改功耗上限，已释放控制。");
+    else if (state.power.error == static_cast<DWORD>(HRESULT_FROM_WIN32(ERROR_CANCELLED))) lstrcpyW(buf,L"外部已更改功耗上限，已保留外部设置。");
     else if (state.power.error == static_cast<DWORD>(E_INVALIDARG)) lstrcpyW(buf,L"持续上限不能高于短时上限。");
     else if (state.power.error) wsprintfW(buf,L"功耗设置错误 %08X，可重试。",state.power.error);
+    else if (state.power.hardware && state.power.interfaceState==PackageLimit::Unavailable)
+        lstrcpyW(buf,L"等待硬件上限回读…");
     else if (state.power.hardware) {
         wchar_t a[24],b[24];
         auto limitText=[](wchar_t* dest,int mw){
@@ -235,6 +341,7 @@ static void showState() {
         limitText(a,state.power.pl1mw);limitText(b,state.power.pl2mw);
         wsprintfW(buf,L"回读  PL1 %s  ·  PL2 %s",a,b);
     }
+    else if (state.power.target && mw<0) wsprintfW(buf,L"等待读数 · 保持 %d MHz 上限",state.power.mhz);
     else if (state.power.target) wsprintfW(buf,L"目标 %d W  ·  频率上限 %d MHz",state.power.target,state.power.mhz);
     else lstrcpyW(buf,mw<0?L"等待封装功耗读数…":L"当前由系统管理。");
     text(ID_WSTATUS,buf);
@@ -256,6 +363,8 @@ static void showState() {
         case WriteError: wsprintfW(buf, L"手动设置失败（%08X），已恢复自动。",static_cast<unsigned>(state.actionError)); break;
         default: lstrcpyW(buf, L"当前仅监测风扇。");
     }
+    if (state.saveError) lstrcpyW(buf,L"设置已应用，保存至登录配置失败。");
+    else if (state.restoreError) wsprintfW(buf,L"部分设置未能恢复（%08X）。",state.restoreError);
     text(ID_STATUS, buf);
 }
 static void request(int value) {
@@ -279,9 +388,14 @@ static void poll() {
     Snapshot received;
     while (updates && PeekNamedPipe(updates, nullptr, 0, nullptr, &bytes, nullptr) &&
            bytes >= sizeof(received) && getPacket(updates, &received, sizeof(received))) {
+        Command ack={0,Ack};
+        sendPacket(commands,&ack,sizeof(ack));
         state = received;
         lastUpdate = GetTickCount64();
-        if (pending && state.serial >= pending) { pending = 0; closing = false; }
+        if (pending && state.serial >= pending) {
+            if (closing) { ShowWindow(window,SW_RESTORE); SetForegroundWindow(window); }
+            pending = 0; closing = false;
+        }
         showState();
     }
     ULONGLONG now = GetTickCount64();
@@ -298,7 +412,7 @@ static void poll() {
     if (child && WaitForSingleObject(child, 0) == WAIT_OBJECT_0) {
         DWORD code = 1; GetExitCodeProcess(child, &code);
         CloseHandle(child); child = nullptr; stopped = true; controls(false);
-        if (closing && code == 0) { EndDialog(window, 0); return; }
+        if (closing && code == 0) { DestroyWindow(window); return; }
         state.rpm = state.temp = -1;
         text(ID_RPM, L"— RPM"); text(ID_TEMP, L"— °C"); text(ID_MODE, L"已断开");text(ID_LIVE,L"已断开");
         text(ID_WATTS,L"— W"); text(ID_WSTATUS,L"控制器已断开。");
@@ -308,10 +422,51 @@ static void poll() {
         KillTimer(window, 1);
     }
 }
+constexpr UINT trayMessage=WM_APP+2;
+static void trayIcon(HWND hwnd,bool add) {
+    NOTIFYICONDATAW icon{};
+    icon.cbSize=sizeof(icon); icon.hWnd=hwnd; icon.uID=1;
+    if (!add) { Shell_NotifyIconW(NIM_DELETE,&icon); trayReady=false; return; }
+    lastTrayAttempt=GetTickCount64();
+    icon.uFlags=NIF_ICON|NIF_TIP|NIF_MESSAGE|NIF_SHOWTIP;
+    icon.uCallbackMessage=trayMessage;
+    icon.hIcon=LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(ID_ICON));
+    lstrcpyW(icon.szTip,L"FNPH1 设备控制台");
+    trayReady=Shell_NotifyIconW(NIM_ADD,&icon)!=FALSE;
+    if (trayReady) { icon.uVersion=NOTIFYICON_VERSION_4; Shell_NotifyIconW(NIM_SETVERSION,&icon); }
+}
+static void openConsole(HWND hwnd) {
+    ShowWindow(hwnd,SW_RESTORE);
+    SetForegroundWindow(GetLastActivePopup(hwnd));
+}
+static void exitConsole(HWND hwnd) {
+    if (!child || stopped) DestroyWindow(hwnd);
+    else if (!closing) { closing=true; request(Close); }
+}
+static void trayMenu(HWND hwnd,POINT pt) {
+    HMENU menu=CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu,MF_STRING,ID_TRAY_OPEN,L"打开控制台");
+    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(menu,MF_STRING,ID_TRAY_EXIT,L"退出并恢复系统");
+    SetForegroundWindow(hwnd);
+    UINT id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,nullptr);
+    DestroyMenu(menu);
+    PostMessageW(hwnd,WM_NULL,0,0);
+    if (id) PostMessageW(hwnd,WM_COMMAND,id,0);
+}
 static INT_PTR CALLBACK onDialog(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (taskbarCreated && msg==taskbarCreated) { trayIcon(hwnd,true); return TRUE; }
     switch (msg) {
     case WM_INITDIALOG: {
         window = hwnd;
+        taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");
+        if (taskbarCreated) ChangeWindowMessageFilterEx(hwnd,taskbarCreated,MSGFLT_ALLOW,nullptr);
+        ChangeWindowMessageFilterEx(hwnd,trayMessage,MSGFLT_ALLOW,nullptr);
+        trayIcon(hwnd,true);
+        HMENU menu=GetSystemMenu(hwnd,FALSE);
+        AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+        AppendMenuW(menu,MF_STRING,0x1f00,L"退出并恢复系统");
         state.rpm = state.temp = state.power.mw = -1;
         appearance::init(hwnd);
         SendDlgItemMessageW(hwnd,ID_WSLIDER,TBM_SETRANGE,TRUE,MAKELPARAM(MIN_WATTS,MAX_WATTS));
@@ -328,7 +483,10 @@ static INT_PTR CALLBACK onDialog(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     case WM_TIMER:
         if(wp==appearance::rotorTimerId)appearance::animateRotor(hwnd);
-        else if(wp==1)poll();
+        else if(wp==1){
+            if (!trayReady && GetTickCount64()-lastTrayAttempt>=3000) trayIcon(hwnd,true);
+            poll();
+        }
         return TRUE;
     case WM_HSCROLL: {
         wchar_t buf[16];
@@ -342,6 +500,8 @@ static INT_PTR CALLBACK onDialog(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND: {
         int id = LOWORD(wp);
+        if(id==ID_TRAY_OPEN){openConsole(hwnd);return TRUE;}
+        if(id==ID_TRAY_EXIT){exitConsole(hwnd);return TRUE;}
         if(id==ID_PREFS){if(!closing)appearance::showSettings(hwnd);return TRUE;}
         if (id==IDCANCEL) {PostMessageW(hwnd,WM_CLOSE,0,0);return TRUE;}
         if(id>=ID_MODE_SOFTWARE && id<=ID_MODE_PL2){
@@ -358,14 +518,34 @@ static INT_PTR CALLBACK onDialog(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
     }
         return FALSE;
+    case WM_CORE_STATE: {
+        LONG_PTR value=wp ? static_cast<LONG_PTR>(state.power.coreError) :
+            (pending || closing ? -2 : (stopped || !state.power.hybrid || FAILED(state.sensorError) ? -1 : state.power.core));
+        SetWindowLongPtrW(hwnd,DWLP_MSGRESULT,value);
+        return TRUE;
+    }
+    case WM_CORE_SET:
+        if (!pending && !closing && !stopped && state.power.hybrid && SUCCEEDED(state.sensorError) && wp<=2)
+            request(CoreBase+static_cast<int>(wp));
+        return TRUE;
+    case trayMessage:
+        switch (LOWORD(lp)) {
+        case NIN_SELECT: case NIN_KEYSELECT: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
+            openConsole(hwnd); break;
+        case WM_CONTEXTMENU: case WM_RBUTTONUP: {
+            POINT pt{}; GetCursorPos(&pt); trayMenu(hwnd,pt); break;
+        }}
+        return TRUE;
+    case WM_SYSCOMMAND:
+        if ((wp&0xfff0)==0x1f00) { exitConsole(hwnd); return TRUE; }
+        return FALSE;
     case WM_CLOSE:
-        if (!child || stopped) EndDialog(hwnd,0);
-        else if (!closing) { closing = true; request(Close); }
+        if (!trayReady) trayIcon(hwnd,true);
+        ShowWindow(hwnd,trayReady ? SW_HIDE : SW_MINIMIZE);
         return TRUE;
     case WM_POWERBROADCAST:
-        if (wp == PBT_APMSUSPEND || wp == PBT_APMRESUMEAUTOMATIC) {
-            if (!closing && child) request(SleepRelease);
-        }
+        if (!closing && child && (wp==PBT_APMSUSPEND || wp==PBT_APMRESUMEAUTOMATIC))
+            request(wp==PBT_APMSUSPEND ? SleepRelease : Wake);
         return TRUE;
     case WM_ENDSESSION:
         if (wp && child) { request(Close); WaitForSingleObject(child, 1200); }
@@ -390,26 +570,39 @@ static INT_PTR CALLBACK onDialog(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (commands) CloseHandle(commands);
         if (updates) CloseHandle(updates);
         if (child) CloseHandle(child);
+        trayIcon(hwnd,false);
         appearance::finish();
+        PostQuitMessage(0);
         return TRUE;
     }
     return FALSE;
 }
 extern "C" void entry() {
-    const wchar_t* p = GetCommandLineW();
-    if (*p == L'"') { ++p; while (*p && *p != L'"') ++p; if (*p) ++p; }
-    else while (*p && *p > L' ') ++p;
-    while (*p == L' ' || *p == L'\t') ++p;
-    if (lstrcmpW(p, L"--controller") == 0) ExitProcess(controller());
+    int argc=0;
+    LPWSTR* argv=CommandLineToArgvW(GetCommandLineW(),&argc);
+    const wchar_t* arg=argv && argc==2 ? argv[1] : L"";
+    loginLaunch=lstrcmpW(arg,L"--login")==0;
+    bool workerLogin=lstrcmpW(arg,L"--controller-login")==0;
+    bool worker=workerLogin || lstrcmpW(arg,L"--controller")==0;
+    if (argv) LocalFree(argv);
+    if (worker) ExitProcess(controller(workerLogin));
     HANDLE single = CreateMutexW(nullptr, FALSE, L"Local\\FNPH1.Fan.Window.1");
     if (single && GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND prior = FindWindowW(L"#32770", L"FNPH1 设备控制台");
-        if (prior && lstrcmpW(p,L"--login")!=0) { ShowWindow(prior, SW_RESTORE); SetForegroundWindow(prior); }
+        if (prior && !loginLaunch) { ShowWindow(prior, SW_RESTORE); SetForegroundWindow(prior); }
         ExitProcess(0);
     }
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_BAR_CLASSES };
     InitCommonControlsEx(&icc);
-    INT_PTR res = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_MAIN), nullptr, onDialog, 0);
+    HWND hwnd=CreateDialogParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_MAIN),nullptr,onDialog,0);
+    int res=hwnd ? 0 : -1;
+    if (hwnd) {
+        if (!loginLaunch || !trayReady) ShowWindow(hwnd,loginLaunch ? SW_SHOWMINNOACTIVE : SW_SHOWNORMAL);
+        MSG msg;
+        while (GetMessageW(&msg,nullptr,0,0)>0) {
+            if (!IsDialogMessageW(hwnd,&msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        }
+    }
     if (single) CloseHandle(single);
     ExitProcess(res < 0 ? 1 : 0);
 }

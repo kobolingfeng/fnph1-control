@@ -112,4 +112,5 @@ HRESULT PackageLimit::release() {
 void PackageLimit::close() {
     if(handle && closeHandle)closeHandle(handle);
     if(dll)FreeLibrary(dll);
+    handle=nullptr; dll=nullptr; unit=0; execute=nullptr; closeHandle=nullptr; status=Absent;
 }

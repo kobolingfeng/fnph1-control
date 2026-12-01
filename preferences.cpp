@@ -1,3 +1,4 @@
+#include <initializer_list>
 #include "preferences.h"
 #include <taskschd.h>
 #include <sddl.h>
@@ -6,6 +7,21 @@
 
 namespace preferences {
 constexpr wchar_t key[]=L"Software\\FEVM\\FNPH1 Console";
+Profile loadProfile(){
+    Profile value{};
+    DWORD n=sizeof(value);
+    if(RegGetValueW(HKEY_CURRENT_USER,key,L"AppliedProfileV1",RRF_RT_REG_BINARY,nullptr,&value,&n) ||
+       n!=sizeof(value))return {};
+    if(value.fan && (value.fan<30 || value.fan>100))value.fan=0;
+    for(int* watts : {&value.software,&value.pl1,&value.pl2})
+        if(*watts<10 || *watts>50)*watts=0;
+    if(value.software || (value.pl1 && value.pl2 && value.pl1>value.pl2))value.pl1=value.pl2=0;
+    if(value.core<0 || value.core>2)value.core=0;
+    return value;
+}
+LONG saveProfile(const Profile& value){
+    return RegSetKeyValueW(HKEY_CURRENT_USER,key,L"AppliedProfileV1",REG_BINARY,&value,sizeof(value));
+}
 bool animations(){
     DWORD v=1,n=sizeof(v);
     return RegGetValueW(HKEY_CURRENT_USER,key,L"Animations",RRF_RT_REG_DWORD,nullptr,&v,&n)!=ERROR_SUCCESS || v!=0;
