@@ -107,18 +107,35 @@ void GameControl::apply(int mode,DWORD_PTR performance,DWORD_PTR efficient){
         if(current.error){refresh();return;}
     }
     current.saveError=state.loadError?state.loadError:rules.set(current.path,mode);
-    if(!current.saveError || mode==GameFree){
-        // A preference belongs to the game. Update its other live instances as well.
-        for(auto e=entries;e;e=e->next){
-            if((e==selected && mode!=GameFree) || !sameGamePath(e->path,current.path))continue;
-            if(!running(e->handle)){e->mode=GameFree;continue;}
-            e->saveError=current.saveError;
-            e->error=change(*e,mode,performance,efficient);
-            e->retryAt=e->error && e->error!=ERROR_CANCELLED && mode!=GameFree?GetTickCount64()+15000:0;
-        }
-        nextScan=0;
-    }
+    if(!current.saveError || mode==GameFree)
+        updateInstances(current.path,mode,performance,efficient,mode==GameFree?nullptr:selected,current.saveError);
     refresh();
+}
+DWORD GameControl::updateInstances(const wchar_t* path,int mode,DWORD_PTR performance,DWORD_PTR efficient,Entry* skip,DWORD saveError){
+    DWORD liveError=0;
+    for(auto e=entries;e;e=e->next){
+        if(e==skip || !sameGamePath(e->path,path))continue;
+        if(!running(e->handle)){e->mode=GameFree;continue;}
+        e->saveError=saveError;
+        e->error=change(*e,mode,performance,efficient);
+        if(e->error && e->error!=ERROR_PROCESS_ABORTED && !liveError)liveError=e->error;
+        e->retryAt=e->error && e->error!=ERROR_CANCELLED && mode!=GameFree?GetTickCount64()+15000:0;
+    }
+    nextScan=0;
+    return liveError;
+}
+DWORD GameControl::editRule(const wchar_t* key,int mode,DWORD_PTR performance,DWORD_PTR efficient,DWORD& liveError){
+    liveError=0;
+    if(state.loadError)return state.loadError;
+    if(mode<GameFree || mode>GameE)return ERROR_INVALID_PARAMETER;
+    auto rule=rules.byKey(key);if(!rule)return ERROR_NOT_FOUND;
+    // A forget releases the rule record. Keep its path through the live-instance update.
+    auto path=static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(),0,(lstrlenW(rule->path())+1)*sizeof(wchar_t)));
+    if(!path)return ERROR_OUTOFMEMORY;
+    lstrcpyW(path,rule->path());
+    DWORD err=rules.set(path,mode);
+    if(!err)liveError=updateInstances(path,mode,performance,efficient,nullptr,0);
+    HeapFree(GetProcessHeap(),0,path);refresh();return err;
 }
 void GameControl::scan(DWORD_PTR performance,DWORD_PTR efficient){
     if(!selfPath || !owner.token.User.Sid)return;

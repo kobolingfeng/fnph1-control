@@ -48,9 +48,9 @@ static void plate(HDC dc,int x,int y,int w,int h,int cut,COLORREF bg,COLORREF bo
     POINT pts[]={{x,y},{x+w-1-cut,y},{x+w-1,y+cut},{x+w-1,y+h-1},{x,y+h-1}};
     shape(dc,pts,5,bg,border);
 }
-static void words(HDC dc,const wchar_t* s,RECT r,Face f,COLORREF c,UINT flags=DT_LEFT|DT_VCENTER){
+static void words(HDC dc,const wchar_t* s,RECT r,Face f,COLORREF c,UINT flags=DT_LEFT|DT_VCENTER,int length=-1){
     auto old=SelectObject(dc,fonts[f]);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,c);
-    DrawTextW(dc,s,-1,&r,flags|DT_SINGLELINE|DT_NOPREFIX);SelectObject(dc,old);
+    DrawTextW(dc,s,length,&r,flags|DT_SINGLELINE|DT_NOPREFIX);SelectObject(dc,old);
 }
 static void circle(HDC dc,int x,int y,int radius,COLORREF color){
     auto b=SelectObject(dc,GetStockObject(DC_BRUSH)),p=SelectObject(dc,GetStockObject(NULL_PEN));
@@ -194,7 +194,8 @@ static const Placement items[]={
     {ID_GAME_P,243,699,85,33,Button,L"只跑大核"},
     {ID_GAME_E,332,699,85,33,Button,L"只跑小核"},
     {ID_GAME_RESTORE,421,699,103,33,Button,L"恢复并忘记"},
-    {ID_GAME_STATUS,170,667,355,23,Label,L"请选择游戏进程"}
+    {ID_GAME_STATUS,157,667,249,23,Label,L"请选择游戏进程"},
+    {ID_SAVED_GAMES,411,664,113,28,Button,L"已记住的游戏"}
 };
 void init(HWND w){
     effects=preferences::animations();
@@ -625,22 +626,150 @@ static void updateCoreControls(HWND dlg) {
     DWORD e=static_cast<DWORD>(SendMessageW(owner,WM_CORE_STATE,1,0));
     if (e && current>=0) preferenceError(dlg,HRESULT_FROM_WIN32(e));
 }
+static void centerDialog(HWND dlg,int wide,int tall){
+    RECT border={0,0,px(wide),px(tall)};AdjustWindowRectExForDpi(&border,GetWindowLongW(dlg,GWL_STYLE),FALSE,GetWindowLongW(dlg,GWL_EXSTYLE),GetDpiForWindow(dlg));
+    int width=border.right-border.left,height=border.bottom-border.top;
+    HWND owner=GetWindow(dlg,GW_OWNER);RECT parent;GetWindowRect(owner,&parent);
+    MONITORINFO mi={sizeof(mi),{},{},0};GetMonitorInfoW(MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST),&mi);
+    RECT visible;if(IsIconic(owner)||!IntersectRect(&visible,&parent,&mi.rcWork))parent=mi.rcWork;
+    int x=(parent.left+parent.right-width)/2,y=(parent.top+parent.bottom-height)/2;
+    if(x+width>mi.rcWork.right)x=mi.rcWork.right-width;
+    if(y+height>mi.rcWork.bottom)y=mi.rcWork.bottom-height;
+    if(x<mi.rcWork.left)x=mi.rcWork.left;
+    if(y<mi.rcWork.top)y=mi.rcWork.top;
+    SetWindowPos(dlg,nullptr,x,y,width,height,SWP_NOZORDER|SWP_NOACTIVATE);
+    BOOL dark=TRUE;DwmSetWindowAttribute(dlg,20,&dark,sizeof(dark));DwmSetWindowAttribute(dlg,35,&canvas,sizeof(canvas));
+}
+static LRESULT CALLBACK gameCheck(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR){
+    if(msg!=WM_PAINT && msg!=WM_PRINTCLIENT){
+        LRESULT res=DefSubclassProc(w,msg,wp,lp);
+        if(msg==BM_SETCHECK || msg==WM_SETFOCUS || msg==WM_KILLFOCUS)InvalidateRect(w,nullptr,FALSE);
+        return res;
+    }
+    PAINTSTRUCT ps{};HDC dc=msg==WM_PRINTCLIENT?(HDC)wp:BeginPaint(w,&ps);RECT r;GetClientRect(w,&r);fill(dc,r,canvas);
+    bool on=SendMessageW(w,BM_GETCHECK,0,0)==BST_CHECKED;
+    plate(dc,1,6,17,17,2,on?orange:inset,on?orange:dim);
+    if(on){line(dc,4,14,8,18,canvas,2);line(dc,8,18,15,10,canvas,2);}
+    words(dc,L"包含无窗口进程",box(26,0,142,29),Small,on?white:muted);
+    if(GetFocus()==w && !(SendMessageW(w,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS))focus(dc,r);
+    if(msg==WM_PAINT)EndPaint(w,&ps);
+    return 0;
+}
+static LRESULT CALLBACK searchField(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR saved){
+    LRESULT result=DefSubclassProc(w,msg,wp,lp);
+    if((msg==WM_PAINT || msg==WM_PRINTCLIENT) && !GetWindowTextLengthW(w)){
+        HDC dc=msg==WM_PRINTCLIENT?(HDC)wp:GetDC(w);
+        if(dc){
+            RECT r;GetClientRect(w,&r);r.left+=px(2);fill(dc,r,panel);
+            words(dc,saved?L"搜索游戏名称或安装路径":L"搜索窗口标题、EXE 或 PID",r,Small,muted);
+            if(msg==WM_PAINT)ReleaseDC(w,dc);
+        }
+    }
+    return result;
+}
+void initGameWindow(HWND dlg,bool saved){
+    centerDialog(dlg,620,saved?480:442);
+    auto add=[&](int id,const wchar_t* cls,const wchar_t* caption,DWORD style,int x,int y,int w,int h,Face font){
+        HWND c=CreateWindowExW(0,cls,caption,WS_CHILD|WS_VISIBLE|style,px(x),px(y),px(w),px(h),dlg,
+                              reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
+        SendMessageW(c,WM_SETFONT,(WPARAM)fonts[font],TRUE);return c;
+    };
+    auto button=[&](int id,const wchar_t* caption,int x,int y,int w){
+        HWND b=add(id,L"BUTTON",caption,WS_TABSTOP|BS_OWNERDRAW,x,y,w,33,Action);
+        SetWindowSubclass(b,interact,1,0);
+    };
+    add(ID_GAME_COUNT,L"STATIC",L"",SS_RIGHT|SS_CENTERIMAGE,410,16,185,33,Small);
+    HWND edit=add(ID_GAME_FILTER,L"EDIT",L"",WS_TABSTOP|ES_AUTOHSCROLL,55,68,saved?529:432,22,Body);
+    SendMessageW(edit,EM_SETCUEBANNER,TRUE,(LPARAM)(saved?L"搜索游戏名称或安装路径":L"搜索窗口标题、EXE 或 PID"));
+    SendMessageW(edit,EM_SETLIMITTEXT,511,0);
+    SetWindowSubclass(edit,searchField,1,saved);
+    if(!saved)button(ID_GAME_REFRESH,L"刷新",509,61,87);
+    HWND list=add(ID_GAME_LIST,L"LISTBOX",L"",WS_TABSTOP|WS_VSCROLL|LBS_NOTIFY|LBS_SORT|LBS_NOINTEGRALHEIGHT|
+                  LBS_OWNERDRAWFIXED|LBS_HASSTRINGS,25,112,570,240,Small);
+    SendMessageW(list,LB_SETITEMHEIGHT,0,px(48));
+    add(ID_GAME_EMPTY,L"STATIC",L"",SS_OWNERDRAW,25,112,570,240,Body);
+    if(saved){
+        HWND path=add(ID_RULE_PATH,L"EDIT",L"",ES_READONLY|ES_AUTOHSCROLL|WS_TABSTOP,82,363,511,24,Small);
+        SendMessageW(path,EM_SETLIMITTEXT,32767,0);
+        add(ID_RULE_STATUS,L"STATIC",L"",SS_CENTERIMAGE,25,389,570,24,Small);
+        button(ID_RULE_P,L"只跑大核",24,429,100);button(ID_RULE_E,L"只跑小核",132,429,100);
+        button(ID_RULE_FORGET,L"忘记规则",250,429,102);button(IDCANCEL,L"完成",496,429,100);
+    }else{
+        HWND c=add(ID_GAME_ALL,L"BUTTON",L"包含无窗口进程",WS_TABSTOP|BS_AUTOCHECKBOX,25,356,170,29,Small);
+        SetWindowSubclass(c,gameCheck,1,0);
+        button(IDCANCEL,L"取消",362,392,94);button(IDOK,L"选择进程",465,392,131);
+    }
+}
+void gameWindowBackground(HWND dlg,HDC dc,bool saved){
+    RECT r;GetClientRect(dlg,&r);fill(dc,r,canvas);
+    plate(dc,24,16,34,32,5,inset,edge);
+    if(saved){
+        line(dc,32,25,47,25,orange,2);line(dc,32,31,47,31,orange,2);line(dc,32,37,43,37,muted);
+    }else{
+        plate(dc,31,24,19,15,2,panel,muted);line(dc,32,28,48,28,orange,2);
+    }
+    words(dc,saved?L"已记住的游戏":L"选择游戏进程",box(70,12,300,39),Section,white);
+    plate(dc,24,60,saved?572:478,36,4,panel,GetFocus()==GetDlgItem(dlg,ID_GAME_FILTER)?orange:edge);
+    auto old=SelectObject(dc,GetStockObject(NULL_BRUSH)),pen=SelectObject(dc,GetStockObject(DC_PEN));
+    SetDCPenColor(dc,muted);Ellipse(dc,px(35),px(71),px(45),px(81));SelectObject(dc,pen);SelectObject(dc,old);
+    line(dc,43,80,48,85,muted,2);
+    plate(dc,24,111,572,242,0,panel,edge);
+    if(saved)words(dc,L"路径",box(25,360,54,25),Small,dim);
+    line(dc,24,saved?417:385,596,saved?417:385,edge);
+}
+HBRUSH gameWindowColors(HDC dc,bool field){
+    SetTextColor(dc,field?white:muted);SetBkColor(dc,field?panel:canvas);
+    return field?panelBrush:canvasBrush;
+}
+void gameWindowItem(const DRAWITEMSTRUCT& it,const wchar_t* name,const wchar_t* detail,const wchar_t* badge,int mode,HICON icon){
+    HDC dc=it.hDC;RECT r=it.rcItem;bool selected=it.itemState&ODS_SELECTED;
+    int saved=SaveDC(dc);SetViewportOrgEx(dc,r.left,r.top,nullptr);
+    int w=MulDiv(r.right-r.left,96,scale);
+    fill(dc,box(0,0,w,48),selected?RGB(48,48,46):panel);
+    line(dc,12,47,w-12,47,edge);
+    COLORREF accent=mode==2?RGB(112,225,191):orange;
+    if(selected)fill(dc,box(0,1,3,45),accent);
+    plate(dc,13,8,32,31,4,inset,selected?accent:edge);
+    if(icon)DrawIconEx(dc,px(18),px(13),icon,px(21),px(21),0,nullptr,DI_NORMAL);
+    else if(mode){
+        plate(dc,21,16,16,15,1,panel,accent);
+        for(int i=0;i<3;++i){int x=23+5*i;line(dc,x,13,x,16,accent);line(dc,x,30,x,33,accent);}
+        words(dc,mode==1?L"P":L"E",box(20,13,18,21),Mono,accent,DT_CENTER|DT_VCENTER);
+    }else{plate(dc,20,16,18,14,2,panel,muted);line(dc,21,20,36,20,accent);}
+    words(dc,name,box(56,2,w-166,24),Body,white,DT_LEFT|DT_VCENTER|DT_END_ELLIPSIS);
+    // The title already shows the EXE. Preserve the final directory when the path is long.
+    int length=mode?lstrlenW(detail)-lstrlenW(name):-1;
+    if(length>3)--length;
+    words(dc,detail,box(56,24,w-160,20),Small,muted,DT_LEFT|DT_VCENTER|(mode?DT_PATH_ELLIPSIS:DT_END_ELLIPSIS),length);
+    int bx=w-93;plate(dc,bx,12,81,23,3,mode==2?RGB(31,53,47):mode==1?RGB(57,42,34):inset,edge);
+    words(dc,badge,box(bx,12,81,23),mode?Small:Mono,mode?accent:muted,DT_CENTER|DT_VCENTER);
+    if((it.itemState&ODS_FOCUS) && !(it.itemState&ODS_NOFOCUSRECT))focus(dc,box(0,0,w,48));
+    RestoreDC(dc,saved);
+}
+void gameDialogButton(const DRAWITEMSTRUCT& it,int mode){
+    if(it.CtlID==ID_GAME_EMPTY){
+        wchar_t msg[128];GetWindowTextW(it.hwndItem,msg,ARRAYSIZE(msg));fill(it.hDC,it.rcItem,panel);
+        words(it.hDC,msg,it.rcItem,Body,muted,DT_CENTER|DT_VCENTER);return;
+    }
+    bool selected=(it.CtlID==ID_RULE_P && mode==1)||(it.CtlID==ID_RULE_E && mode==2);
+    if(it.CtlID!=IDOK && !selected){control(it);return;}
+    int w=MulDiv(it.rcItem.right,96,scale),h=MulDiv(it.rcItem.bottom,96,scale);
+    COLORREF accent=it.CtlID==ID_RULE_E?RGB(112,225,191):orange;
+    bool active=IsWindowEnabled(it.hwndItem)!=FALSE;
+    COLORREF bg=selected?inset:active?accent:panel,fg=selected?accent:active?canvas:dim;
+    if(it.itemState&ODS_SELECTED)bg=RGB(190,118,74);
+    fill(it.hDC,it.rcItem,canvas);
+    plate(it.hDC,0,0,w,h,5,bg,active||selected?accent:edge);
+    if(selected)fill(it.hDC,box(1,h-3,w-2,2),accent);
+    wchar_t label[32];GetWindowTextW(it.hwndItem,label,ARRAYSIZE(label));
+    words(it.hDC,label,it.rcItem,Action,fg,DT_CENTER|DT_VCENTER);
+    if((it.itemState&ODS_FOCUS)&&!(it.itemState&ODS_NOFOCUSRECT))focus(it.hDC,it.rcItem);
+}
+
 static INT_PTR CALLBACK settingsDialog(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
     case WM_INITDIALOG:{
-        RECT border={0,0,px(414),px(386)};AdjustWindowRectExForDpi(&border,GetWindowLongW(dlg,GWL_STYLE),FALSE,GetWindowLongW(dlg,GWL_EXSTYLE),GetDpiForWindow(dlg));
-        int width=border.right-border.left,height=border.bottom-border.top;
-        HWND owner=GetWindow(dlg,GW_OWNER);RECT parent;GetWindowRect(owner,&parent);
-        MONITORINFO mi={sizeof(mi),{},{},0};GetMonitorInfoW(MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST),&mi);
-        RECT visible;
-        if(IsIconic(owner)||!IntersectRect(&visible,&parent,&mi.rcWork))parent=mi.rcWork;
-        int x=(parent.left+parent.right-width)/2,y=(parent.top+parent.bottom-height)/2;
-        if(x+width>mi.rcWork.right)x=mi.rcWork.right-width;
-        if(y+height>mi.rcWork.bottom)y=mi.rcWork.bottom-height;
-        if(x<mi.rcWork.left)x=mi.rcWork.left;
-        if(y<mi.rcWork.top)y=mi.rcWork.top;
-        SetWindowPos(dlg,nullptr,x,y,width,height,SWP_NOZORDER|SWP_NOACTIVATE);
-        BOOL dark=TRUE;DwmSetWindowAttribute(dlg,20,&dark,sizeof(dark));DwmSetWindowAttribute(dlg,35,&canvas,sizeof(canvas));
+        centerDialog(dlg,414,386);
         struct Row{int id,x,y,w,h;const wchar_t* name;};
         Row rows[]={{ID_EFFECTS,20,59,374,63,L"图形动画"},{ID_STARTUP,20,130,374,63,L"开机自启"},
                     {ID_CORE_LABEL,21,198,372,24,L"核心调度  ·  Windows 线程策略"},

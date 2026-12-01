@@ -12,14 +12,16 @@
 // including a forced close. Only explicit commands change the hardware.
 enum Action { Release = -1, Close = -2, SleepRelease = -3, Wake = -4, Ack = -5, PowerBase = 1000, ModeBase = 2000, CoreBase = 3000 };
 enum Notice { Watching, Applied, Automatic, Hot, Stalled, ReadError, WriteError, ReleaseError, Connecting };
-constexpr int GameSelect=4000, GameChange=4010;
-struct Command { int serial, value; GameId game{}; };
+constexpr int GameSelect=4000, GameChange=4010, SavedChange=4020;
+struct Command { int serial, value; GameId game{}; wchar_t ruleKey[39]{}; };
 struct Snapshot {
     int rpm, temp, manual, serial, sampleIndex;
     Notice notice;
     HRESULT sensorError, actionError;
     PowerSample power;
     GameState game;
+    int ruleSerial;
+    DWORD ruleError,ruleLiveError;
     DWORD saveError, restoreError;
     bool savedPower;
 };
@@ -157,6 +159,10 @@ static int controller(bool login) {
             } else if (req.value>=GameChange && req.value<=GameChange+GameE) {
                 if(sameGame(req.game,games.state.id))
                     games.apply(req.value-GameChange,power.data.activity.pMask,power.data.activity.eMask);
+            } else if(req.value>=SavedChange && req.value<=SavedChange+GameE){
+                s.ruleSerial=req.serial;
+                s.ruleError=games.editRule(req.ruleKey,req.value-SavedChange,power.data.activity.pMask,
+                                           power.data.activity.eMask,s.ruleLiveError);
             } else if (req.value==Wake) {
                 if (suspended) { suspended=false; restoreUntil=now+90000; }
             } else if (!suspended) {
@@ -302,6 +308,7 @@ static void controls(bool valid) {
     EnableWindow(GetDlgItem(window,ID_MODE_PL2),allow && valid && hardwareOK);
     for(int id=ID_CORE_DEFAULT;id<=ID_CORE_EFFICIENCY_ONLY;++id)
         EnableWindow(GetDlgItem(window,id),allow && valid && state.power.hybrid);
+    EnableWindow(GetDlgItem(window,ID_SAVED_GAMES),allow && child);
     bool masks=state.power.activity.pMask && state.power.activity.eMask;
     bool game=allow && sameGame(gameChoice.id,state.game.id) && state.game.alive;
     EnableWindow(GetDlgItem(window,ID_GAME_PICK),allow && masks);
@@ -425,13 +432,23 @@ static void showState() {
     else if (state.restoreError) wsprintfW(buf,L"部分设置未能恢复（%08X）。",state.restoreError);
     text(ID_STATUS, buf);
 }
-static void request(int value) {
-    if (!commands || stopped) return;
+static int request(int value,const wchar_t* key=nullptr) {
+    if (!commands || stopped) return 0;
     Command req = {++sequence, value, gameChoice.id};
-    if (!sendPacket(commands, &req, sizeof(req))) return;
+    if(key)lstrcpynW(req.ruleKey,key,ARRAYSIZE(req.ruleKey));
+    if (!sendPacket(commands, &req, sizeof(req))) return 0;
     pending = req.serial;
     controls(false);
     text(value>=GameSelect?ID_GAME_STATUS:value>=CoreBase?ID_CORE_STATUS:value>=PowerBase?ID_WSTATUS:ID_STATUS, value == Close ? L"正在退出…" : L"正在应用设置…");
+    return req.serial;
+}
+static int submitRule(const wchar_t* key,int mode){
+    return pending || closing?0:request(SavedChange+mode,key);
+}
+static bool ruleResult(int serial,DWORD& error,DWORD& liveError){
+    if(state.ruleSerial==serial){error=state.ruleError;liveError=state.ruleLiveError;return true;}
+    if(stopped || !child){error=ERROR_BROKEN_PIPE;liveError=0;return true;}
+    return false;
 }
 static void record(int rpm) {
     history[historyPos] = rpm;
@@ -571,6 +588,7 @@ static INT_PTR CALLBACK onDialog(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         }
         if (pending || closing || stopped || !IsWindowEnabled(GetDlgItem(hwnd,id))) return FALSE;
+        if(id==ID_SAVED_GAMES){showSavedGames(hwnd,{submitRule,ruleResult});return TRUE;}
         if(id==ID_GAME_PICK){
             GameChoice choice=gameChoice;
             if(chooseGame(hwnd,child?GetProcessId(child):0,choice) &&

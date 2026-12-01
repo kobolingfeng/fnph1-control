@@ -39,6 +39,7 @@ class GameControl {
     Entry* known(DWORD pid)const;
     Entry* track(HANDLE handle,GameId id,wchar_t* path);
     DWORD change(Entry& entry,int mode,DWORD_PTR performance,DWORD_PTR efficient);
+    DWORD updateInstances(const wchar_t* path,int mode,DWORD_PTR performance,DWORD_PTR efficient,Entry* skip,DWORD saveError);
     void scan(DWORD_PTR performance,DWORD_PTR efficient);
     void refresh();
 public:
@@ -46,6 +47,7 @@ public:
     void open();
     void select(GameId id);
     void apply(int mode,DWORD_PTR performance,DWORD_PTR efficient);
+    DWORD editRule(const wchar_t* key,int mode,DWORD_PTR performance,DWORD_PTR efficient,DWORD& liveError);
     void poll(DWORD_PTR performance,DWORD_PTR efficient);
     bool restoreAll();
     void close();
@@ -53,3 +55,8 @@ public:
 
 struct GameChoice { GameId id; wchar_t name[MAX_PATH]; };
 bool chooseGame(HWND owner,DWORD workerPid,GameChoice& choice);
+struct RuleEditor {
+    int (*submit)(const wchar_t* key,int mode);
+    bool (*result)(int serial,DWORD& error,DWORD& liveError);
+};
+void showSavedGames(HWND owner,RuleEditor editor);

@@ -28,9 +28,14 @@ GameRules::Rule* GameRules::make(const wchar_t* path,int mode){
     }
     return r;
 }
+int GameRules::Rule::mode()const{return data[0]==L'P'?GameP:GameE;}
+const GameRules::Rule* GameRules::byKey(const wchar_t* key)const{
+    for(auto r=first;r;r=r->next)if(lstrcmpW(key,r->key)==0)return r;
+    return nullptr;
+}
 int GameRules::mode(const wchar_t* path){
     Rule* r=*find(path);
-    return r?(r->data[0]==L'P'?GameP:GameE):GameFree;
+    return r?r->mode():GameFree;
 }
 bool GameRules::possible(const wchar_t* name)const{
     for(auto r=first;r;r=r->next)if(sameGamePath(name,r->name))return true;
