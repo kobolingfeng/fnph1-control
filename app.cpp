@@ -151,7 +151,7 @@ static int controller(bool login) {
                 if (suspended) { suspended=false; restoreUntil=now+90000; }
             } else if (!suspended) {
                 s.restoreError=0;
-                if (req.value>=CoreBase && req.value<=CoreBase+2) {
+                if (req.value>=CoreBase && req.value<=CoreBase+static_cast<int>(EfficiencyOnly)) {
                     todo.core=0;
                     power.setCore(req.value-CoreBase);
                     if (!power.data.coreError) { saved.core=power.data.core; save=true; }
@@ -525,7 +525,7 @@ static INT_PTR CALLBACK onDialog(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     }
     case WM_CORE_SET:
-        if (!pending && !closing && !stopped && state.power.hybrid && SUCCEEDED(state.sensorError) && wp<=2)
+        if (!pending && !closing && !stopped && state.power.hybrid && SUCCEEDED(state.sensorError) && wp<=EfficiencyOnly)
             request(CoreBase+static_cast<int>(wp));
         return TRUE;
     case trayMessage:

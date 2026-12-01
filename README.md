@@ -36,7 +36,7 @@
 - **图形动画**默认开启。风扇转速驱动扇叶，实测 CPU 封装瓦数控制芯片内点亮的单元和走线电流，CPU 温度控制散热片颜色和热流。关闭后仪表按采样更新，扇叶、电流与热流停止运动。选项保存在当前用户的 Windows 注册表。
 - **开机自启**默认关闭。开启后，当前账户登录 Windows 时，控制台会在通知区域启动。设备就绪后自动恢复上次成功应用的手动风扇、功耗和核心调度设置。仅移动滑块不会保存。正常退出会还原本次会话的系统设置，并保留下次登录用的配置。在界面点击“恢复自动”“恢复系统 / 恢复原值”或“跟随系统”，可分别清除对应的登录配置。应用将已启用的 EXE 复制到 Program Files 的专用目录，并注册仅针对该账户的交互式登录任务。关闭开关会移除任务；若副本仍在运行，该次可能保留副本文件。更换新版 EXE 后，在新版里关闭再打开开关即可更新自启副本。登录触发器采用 Windows 任务计划程序。[Microsoft 登录触发器说明](https://learn.microsoft.com/en-us/windows/win32/taskschd/logontrigger-userid)
 
-- **核心调度**提供“跟随系统”“优先性能核”和“优先能效核”。应用在检测到不同效率类别且 Windows 提供相应选项时启用该项。在当前会话的临时电源方案中，同时设置接电与电池下的长线程和短线程偏好。Windows 继续决定每个线程的实际去向，所有物理核心保持在线。“跟随系统”还原原方案的调度偏好，已应用的免驱功耗目标可独立继续运行。本版本没有 FNPH1 BIOS 物理关核开关。[微软长线程调度策略](https://learn.microsoft.com/en-us/windows-hardware/customize/power-settings/configuration-for-hetero-power-scheduling-schedulingpolicy) · [微软短线程调度策略](https://learn.microsoft.com/en-us/windows-hardware/customize/power-settings/configuration-for-hetero-power-scheduling-shortschedulingpolicy)
+- **核心调度**提供五档。“优先性能核”和“优先能效核”设置线程放置偏好。“仅性能核”和“仅能效核”针对受该电源策略管理的线程设置核心类别约束。Windows 在接电和使用电池时均应用所选的长线程和短线程策略。所有物理核心保持在线。在本机对普通测试线程采样时，两个限定档均出现过跨核调度，短任务尤其明显。“跟随系统”恢复原电源方案的策略，已应用的免驱功耗目标继续生效。已有的三档登录配置可直接沿用。[GPD 体感助手的五档策略说明](https://www.softwincn.com/newsinfo/8130127.html) · [微软长线程调度策略](https://learn.microsoft.com/en-us/windows-hardware/customize/power-settings/configuration-for-hetero-power-scheduling-schedulingpolicy) · [微软短线程调度策略](https://learn.microsoft.com/en-us/windows-hardware/customize/power-settings/configuration-for-hetero-power-scheduling-shortschedulingpolicy)
 
 ## 编译
 

@@ -32,7 +32,7 @@ void PackagePower::reportPlan() {
     }
 }
 void PackagePower::setCore(int mode) {
-    data.coreError = !data.hybrid || mode < 0 || mode > 2 ? ERROR_NOT_SUPPORTED : plan.scheduling(mode);
+    data.coreError = data.hybrid ? plan.scheduling(mode) : ERROR_NOT_SUPPORTED;
     reportPlan();
 }
 DWORD PackagePower::releaseAll() {

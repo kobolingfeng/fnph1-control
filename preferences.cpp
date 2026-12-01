@@ -1,5 +1,6 @@
 #include <initializer_list>
 #include "preferences.h"
+#include "session_plan.h"
 #include <taskschd.h>
 #include <sddl.h>
 #include <aclapi.h>
@@ -16,7 +17,7 @@ Profile loadProfile(){
     for(int* watts : {&value.software,&value.pl1,&value.pl2})
         if(*watts<10 || *watts>50)*watts=0;
     if(value.software || (value.pl1 && value.pl2 && value.pl1>value.pl2))value.pl1=value.pl2=0;
-    if(value.core<0 || value.core>2)value.core=0;
+    if(value.core<FollowSystem || value.core>EfficiencyOnly)value.core=FollowSystem;
     return value;
 }
 LONG saveProfile(const Profile& value){

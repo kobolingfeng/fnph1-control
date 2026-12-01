@@ -111,7 +111,11 @@ DWORD SessionPlan::change(bool scheduling, int value) {
         if (!e) e = PowerReadDCValueIndex(nullptr,&original,&processor,&id,&dc);
         if (e) break;
         DWORD requested = static_cast<DWORD>(value);
-        if (scheduling && value) ac = dc = value == 1 ? 2 : 4;
+        if (scheduling && value != FollowSystem) {
+            // SCHEDPOLICY and SHORTSCHEDPOLICY use the same Windows indices.
+            constexpr DWORD windowsPolicy[] = {0, 2, 4, 1, 3};
+            ac = dc = windowsPolicy[value];
+        }
         if (!scheduling && value) {
             if (!ac || ac > requested) ac = requested;
             if (!dc || dc > requested) dc = requested;

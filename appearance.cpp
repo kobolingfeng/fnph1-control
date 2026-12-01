@@ -406,7 +406,7 @@ bool control(const DRAWITEMSTRUCT& it){
     HDC dc=it.hDC;const RECT r=it.rcItem;
     bool segment=it.CtlID>=ID_MODE_SOFTWARE&&it.CtlID<=ID_MODE_PL2;
     bool selected=segment&&static_cast<int>(it.CtlID)==ID_MODE_SOFTWARE+mode;
-    if (it.CtlID>=ID_CORE_DEFAULT && it.CtlID<=ID_CORE_EFFICIENCY) {
+    if (it.CtlID>=ID_CORE_DEFAULT && it.CtlID<=ID_CORE_EFFICIENCY_ONLY) {
         segment=true; selected=static_cast<int>(it.CtlID)==ID_CORE_DEFAULT+displayedCore;
     }
     bool disabled=it.itemState&ODS_DISABLED,held=it.itemState&ODS_SELECTED,hot=it.hwndItem==hovered;
@@ -500,18 +500,22 @@ static void updateCoreControls(HWND dlg) {
     int current=static_cast<int>(SendMessageW(owner,WM_CORE_STATE,0,0));
     if (current==displayedCore) return;
     displayedCore=current;
-    for (int i=ID_CORE_DEFAULT;i<=ID_CORE_EFFICIENCY;++i) {
+    for (int i=ID_CORE_DEFAULT;i<=ID_CORE_EFFICIENCY_ONLY;++i) {
         HWND button=GetDlgItem(dlg,i);
         EnableWindow(button,current>=0); InvalidateRect(button,nullptr,FALSE);
     }
-    SetDlgItemTextW(dlg,ID_CORE_LABEL,current==-1 ? L"核心调度  ·  此设备当前不可用" : L"核心调度  ·  Windows 线程偏好");
+    const wchar_t* caption=L"核心调度  ·  Windows 线程策略";
+    if (current==-1) caption=L"核心调度  ·  此设备当前不可用";
+    if (current==ID_CORE_PERFORMANCE_ONLY-ID_CORE_DEFAULT || current==ID_CORE_EFFICIENCY_ONLY-ID_CORE_DEFAULT)
+        caption=L"核心调度  ·  已请求限定，线程仍可能跨核";
+    SetDlgItemTextW(dlg,ID_CORE_LABEL,caption);
     DWORD e=static_cast<DWORD>(SendMessageW(owner,WM_CORE_STATE,1,0));
     if (e && current>=0) preferenceError(dlg,HRESULT_FROM_WIN32(e));
 }
 static INT_PTR CALLBACK settingsDialog(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
     case WM_INITDIALOG:{
-        RECT border={0,0,px(414),px(348)};AdjustWindowRectExForDpi(&border,GetWindowLongW(dlg,GWL_STYLE),FALSE,GetWindowLongW(dlg,GWL_EXSTYLE),GetDpiForWindow(dlg));
+        RECT border={0,0,px(414),px(386)};AdjustWindowRectExForDpi(&border,GetWindowLongW(dlg,GWL_STYLE),FALSE,GetWindowLongW(dlg,GWL_EXSTYLE),GetDpiForWindow(dlg));
         int width=border.right-border.left,height=border.bottom-border.top;
         HWND owner=GetWindow(dlg,GW_OWNER);RECT parent;GetWindowRect(owner,&parent);
         MONITORINFO mi={sizeof(mi),{},{},0};GetMonitorInfoW(MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST),&mi);
@@ -526,10 +530,11 @@ static INT_PTR CALLBACK settingsDialog(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
         BOOL dark=TRUE;DwmSetWindowAttribute(dlg,20,&dark,sizeof(dark));DwmSetWindowAttribute(dlg,35,&canvas,sizeof(canvas));
         struct Row{int id,x,y,w,h;const wchar_t* name;};
         Row rows[]={{ID_EFFECTS,20,59,374,63,L"图形动画"},{ID_STARTUP,20,130,374,63,L"开机自启"},
-                    {ID_CORE_LABEL,21,198,372,24,L"核心调度  ·  Windows 线程偏好"},
+                    {ID_CORE_LABEL,21,198,372,24,L"核心调度  ·  Windows 线程策略"},
                     {ID_CORE_DEFAULT,20,226,122,32,L"跟随系统"},{ID_CORE_PERFORMANCE,145,226,123,32,L"优先性能核"},
                     {ID_CORE_EFFICIENCY,271,226,123,32,L"优先能效核"},
-                    {ID_PREFSTATUS,21,271,372,21,L""},{IDOK,290,303,104,30,L"完成"}};
+                    {ID_CORE_PERFORMANCE_ONLY,20,264,185,32,L"仅性能核"},{ID_CORE_EFFICIENCY_ONLY,208,264,186,32,L"仅能效核"},
+                    {ID_PREFSTATUS,21,309,372,21,L""},{IDOK,290,341,104,30,L"完成"}};
         for(auto& row:rows){
             bool toggle=row.id==ID_EFFECTS||row.id==ID_STARTUP;
             bool label=row.id==ID_PREFSTATUS||row.id==ID_CORE_LABEL;
@@ -550,7 +555,7 @@ static INT_PTR CALLBACK settingsDialog(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
         int id=LOWORD(wp);
         if(id==IDCANCEL||id==IDOK){EndDialog(dlg,id);return TRUE;}
         if(HIWORD(wp)!=BN_CLICKED)return FALSE;
-        if(id>=ID_CORE_DEFAULT && id<=ID_CORE_EFFICIENCY){
+        if(id>=ID_CORE_DEFAULT && id<=ID_CORE_EFFICIENCY_ONLY){
             SendMessageW(GetWindow(dlg,GW_OWNER),WM_CORE_SET,id-ID_CORE_DEFAULT,0);
             SetDlgItemTextW(dlg,ID_PREFSTATUS,L""); updateCoreControls(dlg); return TRUE;
         }
@@ -577,7 +582,7 @@ static INT_PTR CALLBACK settingsDialog(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
         PAINTSTRUCT ps{};HDC dc=msg==WM_PAINT?BeginPaint(dlg,&ps):reinterpret_cast<HDC>(wp);
         RECT r;GetClientRect(dlg,&r);fill(dc,r,canvas);
         fill(dc,box(20,20,3,23),orange);words(dc,L"偏好设置",box(33,11,230,40),Section,white);
-        line(dc,20,297,394,297,edge);
+        line(dc,20,335,394,335,edge);
         if(msg==WM_PAINT)EndPaint(dlg,&ps);
         return TRUE;
     }
