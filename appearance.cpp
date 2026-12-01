@@ -1,5 +1,6 @@
 #include "appearance.h"
 #include "rotor.h"
+#include "core_art.h"
 #include "preferences.h"
 #include "ui.h"
 #include <commctrl.h>
@@ -9,7 +10,7 @@ namespace appearance {
 constexpr COLORREF canvas=RGB(17,20,23),panel=RGB(30,34,37),hero=RGB(35,39,42),
     edge=RGB(64,69,72),muted=RGB(173,181,183),white=RGB(244,243,237),orange=RGB(255,111,61),
     green=RGB(149,216,172),dim=RGB(120,129,132),inset=RGB(23,27,30);
-constexpr int width=960,height=704;
+constexpr int width=960,height=766;
 enum Face {Body,Small,Mono,Section,Brand,Rpm,Watts,Temp,Target,Unit,Action,FaceCount};
 static HFONT fonts[FaceCount];
 static HBRUSH panelBrush,heroBrush,canvasBrush;
@@ -19,7 +20,9 @@ static bool effects;
 static double flow,heatPhase;
 static CoreActivity coreActivity;
 static int homeCore=-1, groupLoad[2]={-1,-1};
-static double corePhase[2];
+static double corePhase[2],coreLevels[CoreActivity::capacity];
+static CoreArt coreArt;
+static int highlightedGame;
 static ULONGLONG lastGaugeFrame;
 static double turns,visualRpm;
 static UINT_PTR frameTimer;
@@ -84,10 +87,12 @@ void background(HWND w,HDC dc){
     plate(dc,24,79,577,237,16,hero,edge);
     plate(dc,615,79,321,141,13,panel,edge);plate(dc,615,232,321,84,13,panel,edge);
     plate(dc,24,331,449,224,13,panel,edge);plate(dc,487,331,449,224,13,panel,edge);
-    plate(dc,24,569,912,116,13,panel,edge);
+    plate(dc,24,569,912,178,13,panel,edge);
     fill(dc,box(47,587,3,16),orange);
     words(dc,L"核心调度",box(59,579,130,32),Section,white);
-    line(dc,552,584,552,669,edge);
+    line(dc,552,584,552,732,edge);
+    line(dc,47,658,524,658,edge);
+    words(dc,L"游戏核心限定",box(47,666,128,25),Body,white);
     fill(dc,box(46,103,3,14),orange);
     words(dc,L"散热风扇",box(59,96,130,26),Section,white);
     words(dc,L"转速趋势",box(47,222,120,18),Small,muted);
@@ -183,8 +188,13 @@ static const Placement items[]={
     {ID_CORE_EFFICIENCY,239,617,93,32,Button,L"优先能效核"},
     {ID_CORE_PERFORMANCE_ONLY,335,617,93,32,Button,L"仅性能核"},
     {ID_CORE_EFFICIENCY_ONLY,431,617,93,32,Button,L"仅能效核"},
-    {ID_CORE_STATUS,47,652,480,25,Label,L"正在读取调度策略…"},
-    {ID_CORE_GRAPH,567,581,349,88,Metric,L"性能核与能效核实时占用率"}
+    {ID_CORE_STATUS,165,584,360,23,Label,L"正在读取调度策略…"},
+    {ID_CORE_GRAPH,567,581,349,156,Metric,L"性能核与能效核实时占用率"},
+    {ID_GAME_PICK,47,699,190,33,Button,L"选择运行中的游戏"},
+    {ID_GAME_P,243,699,85,33,Button,L"只跑大核"},
+    {ID_GAME_E,332,699,85,33,Button,L"只跑小核"},
+    {ID_GAME_RESTORE,421,699,103,33,Button,L"恢复原范围"},
+    {ID_GAME_STATUS,170,667,355,23,Label,L"请选择游戏进程"}
 };
 void init(HWND w){
     effects=preferences::animations();
@@ -276,8 +286,11 @@ void animateRotor(HWND w){
         corePhase[i]+=dt*(0.45+groupLoad[i]/52.0);
         corePhase[i]-=static_cast<unsigned>(corePhase[i]);
     }
+    for(int n=0;n<coreActivity.total;++n){
+        int target=coreActivity.busy[n];if(target<=100)coreLevels[n]+=(target-coreLevels[n])*dt/(0.19+dt);
+    }
     ULONGLONG ms=GetTickCount64();
-    if(ms-lastGaugeFrame>=65){
+    if(ms-lastGaugeFrame>=32){
         lastGaugeFrame=ms;
         if(packageMw>0)InvalidateRect(GetDlgItem(w,ID_CHIP),nullptr,FALSE);
         if(cpuCelsius>0)InvalidateRect(GetDlgItem(w,ID_SINK),nullptr,FALSE);
@@ -295,6 +308,7 @@ void setCores(HWND w,int value,const CoreActivity* sample){
     }
     if(!sample && !coreActivity.total)return;
     coreActivity=sample?*sample:CoreActivity{};
+    if(!effects)for(int n=0;n<coreActivity.total;++n)coreLevels[n]=coreActivity.busy[n]<=100?coreActivity.busy[n]:0;
     for(int row=0;row<2;++row){
         int first=row?coreActivity.performance:0,end=row?coreActivity.total:coreActivity.performance;
         int sum=0,valid=0;
@@ -304,39 +318,44 @@ void setCores(HWND w,int value,const CoreActivity* sample){
     InvalidateRect(GetDlgItem(w,ID_CORE_GRAPH),nullptr,FALSE);
 }
 static void coreGraph(HDC dc){
+    coreArt.draw(dc,box(0,24,348,107),coreActivity,coreLevels,corePhase,effects);
     for(int row=0;row<2;++row){
-        int y=4+row*43, first=row?coreActivity.performance:0;
-        int count=row?coreActivity.total-first:coreActivity.performance;
-        COLORREF color=row?RGB(106,207,182):RGB(255,133,76);
-        COLORREF low=row?RGB(43,67,65):RGB(72,53,46);
-        wchar_t title[32],value[16];
-        if(count)wsprintfW(title,L"%s ×%d",row?L"能效核":L"性能核",count);
-        else lstrcpyW(title,row?L"能效核":L"性能核");
+        int first=row?coreActivity.performance:0,count=row?coreActivity.total-first:coreActivity.performance;
+        int x=row?180:3;
+        COLORREF tint=row?RGB(104,220,183):RGB(255,144,84);
+        wchar_t caption[32],value[16];
+        wsprintfW(caption,L"%s ×%d",row?L"能效核":L"性能核",count);
         if(groupLoad[row]>=0)wsprintfW(value,L"%d%%",groupLoad[row]);else lstrcpyW(value,L"—");
-        words(dc,title,box(1,y,112,18),Small,color);
-        words(dc,value,box(276,y,68,18),Mono,white,DT_RIGHT|DT_VCENTER);
-        line(dc,112,y+10,265,y+10,edge);
-        if(!count){fill(dc,box(1,y+23,343,12),inset);continue;}
+        words(dc,caption,box(x,0,105,22),Small,tint);
+        words(dc,value,box(x+107,0,54,22),Mono,white,DT_RIGHT|DT_VCENTER);
         for(int n=0;n<count;++n){
-            int x=1+n*344/count, width=(n+1)*344/count-n*344/count-2;
+            int left=x+161*n/count,width=161*(n+1)/count-161*n/count-2;
             int busy=coreActivity.busy[first+n];
-            fill(dc,box(x,y+22,width,13),busy==CoreActivity::unknown?inset:low);
-            if(busy<=100 && busy>0){
-                int length=(width*busy+99)/100;
-                fill(dc,box(x,y+22,length,13),color);
-                if(effects){
-                    double phase=corePhase[row]+n*0.17;phase-=static_cast<int>(phase);
-                    int spot=static_cast<int>(phase*(width-1));
-                    fill(dc,box(x+spot,y+22,1,13),RGB(235,239,226));
-                }
-            }
+            fill(dc,box(left,139,width,8),inset);
+            if(busy<=100 && busy>0)fill(dc,box(left,139,(width*busy+99)/100,8),tint);
         }
     }
+}
+static COLORREF tint(COLORREF base,COLORREF lit,double level){
+    return RGB(GetRValue(base)+(GetRValue(lit)-GetRValue(base))*level,
+               GetGValue(base)+(GetGValue(lit)-GetGValue(base))*level,
+               GetBValue(base)+(GetBValue(lit)-GetBValue(base))*level);
+}
+static POINT tracePoint(int start,int a,int b,int c,int y,int yy,double phase){
+    // Sample the outer pad, diagonal bend and chip pin as one continuous route.
+    double x=c+(start-c)*phase;
+    int sign=start>c?1:-1;
+    double t=(x-b)*sign<0?1:(x-a)*sign>0?0:(x-a)/(b-a);
+    return {static_cast<LONG>(x+.5),static_cast<LONG>(y+(yy-y)*t+.5)};
+}
+static POINT plumePoint(int lane,double t,double drift){
+    double bend=t*(1-t)*(2*t-1)*56;
+    return {static_cast<LONG>(16+lane*15+bend+drift*t+.5),static_cast<LONG>(25-t*22+.5)};
 }
 static void instrument(const DRAWITEMSTRUCT& item){
     HDC out=item.hDC;RECT r=item.rcItem;
     if(!gaugeDC){
-        gaugeDC=CreateCompatibleDC(out);gaugeBitmap=CreateCompatibleBitmap(out,px(350)+1,px(88)+1);
+        gaugeDC=CreateCompatibleDC(out);gaugeBitmap=CreateCompatibleBitmap(out,px(350)+1,px(156)+1);
         if(gaugeDC&&gaugeBitmap)oldGaugeBitmap=SelectObject(gaugeDC,gaugeBitmap);
     }
     HDC dc=oldGaugeBitmap?gaugeDC:out;
@@ -360,8 +379,16 @@ static void instrument(const DRAWITEMSTRUCT& item){
                 circle(dc,c,yy,2,trace);
                 if(effects&&on&&packageMw>0){
                     double f=flow+i*0.23+side*0.43;f-=static_cast<int>(f);
-                    int x=c+static_cast<int>((b-c)*f);
-                    fill(dc,box(x,yy-1,3,2),RGB(255,159,96));
+                    const COLORREF glow=RGB(255,178,108);
+                    POINT head=tracePoint(start,a,b,c,y,yy,f);
+                    for(int k=4;k>0;--k){
+                        double from=f-.045*k,to=from+.045;
+                        if(to<=0)continue;
+                        POINT tail=tracePoint(start,a,b,c,y,yy,from<0?0:from);
+                        POINT tip=tracePoint(start,a,b,c,y,yy,to);
+                        line(dc,tail.x,tail.y,tip.x,tip.y,tint(copper,glow,(5-k)/4.),2);
+                    }
+                    circle(dc,head.x,head.y,1,RGB(255,223,178));
                 }
             }
         }
@@ -381,10 +408,16 @@ static void instrument(const DRAWITEMSTRUCT& item){
         int lit=temp<0?0:(temp-30)/8+1;if(lit<1&&temp>=0)lit=1;if(lit>7)lit=7;
         if(temp>=0){
             for(int i=0;i<3;++i){
-                double f=effects?heatPhase+i*0.32:0.40;f-=static_cast<int>(f);
-                int x=19+i*14,y=20-static_cast<int>(f*(temp>=70?13:9));
-                COLORREF air=effects&&f<0.55?hot:RGB(100,111,110);
-                line(dc,x,y+5,x+3,y+2,air);line(dc,x+3,y+2,x+3,y-1,air);
+                double phase=effects?heatPhase+i*.32:.45;phase-=static_cast<int>(phase);
+                double drift=(i-1)*3+phase*(1-phase)*10;
+                for(int k=0;k<11;++k){
+                    double t=k/11.,next=(k+1)/11.;
+                    double distance=t-phase;if(distance<0)distance=-distance;
+                    if(distance>.5)distance=1-distance;
+                    double light=(.2+.8/(1+85*distance*distance))*(1-.68*t);
+                    POINT a=plumePoint(i,t,drift),b=plumePoint(i,next,drift);
+                    line(dc,a.x,a.y,b.x,b.y,tint(panel,hot,light),1);
+                }
             }
         }
         for(int i=0;i<7;++i){
@@ -401,6 +434,7 @@ static void instrument(const DRAWITEMSTRUCT& item){
 }
 
 void finish(){
+    coreArt.close();
     if(gaugeDC&&oldGaugeBitmap)SelectObject(gaugeDC,oldGaugeBitmap);
     if(gaugeDC)DeleteDC(gaugeDC);
     if(gaugeBitmap)DeleteObject(gaugeBitmap);
@@ -410,6 +444,11 @@ void finish(){
 HBRUSH label(HDC dc,int id){
     bool header=id==ID_WHINT;SetTextColor(dc,muted);SetBkColor(dc,header?canvas:panel);SetBkMode(dc,OPAQUE);
     return header?canvasBrush:panelBrush;
+}
+void gameMode(HWND w,int value){
+    if(highlightedGame==value)return;
+    highlightedGame=value;
+    for(int id=ID_GAME_P;id<=ID_GAME_E;++id)InvalidateRect(GetDlgItem(w,id),nullptr,FALSE);
 }
 void selectMode(HWND w,int m){
     mode=m;for(int i=ID_MODE_SOFTWARE;i<=ID_MODE_PL2;++i)InvalidateRect(GetDlgItem(w,i),nullptr,FALSE);
@@ -475,6 +514,9 @@ bool control(const DRAWITEMSTRUCT& it){
         int active=GetDlgItem(GetParent(it.hwndItem),ID_CORE_GRAPH)?homeCore:displayedCore;
         segment=true; selected=active>=0 && static_cast<int>(it.CtlID)==ID_CORE_DEFAULT+active;
     }
+    if(it.CtlID==ID_GAME_P || it.CtlID==ID_GAME_E){
+        segment=true;selected=highlightedGame==static_cast<int>(it.CtlID)-ID_GAME_P+1;
+    }
     bool disabled=it.itemState&ODS_DISABLED,held=it.itemState&ODS_SELECTED,hot=it.hwndItem==hovered;
     bool primary=it.CtlID==ID_APPLY||it.CtlID==ID_WAPPLY,power=it.CtlID==ID_WAPPLY;
     int w=MulDiv(r.right,96,scale),h=MulDiv(r.bottom,96,scale);
@@ -487,10 +529,14 @@ bool control(const DRAWITEMSTRUCT& it){
     if(!disabled&&primary&&hot){bg=power?RGB(255,148,100):white;border=bg;}
     if(!disabled&&held){bg=RGB(74,65,59);fg=white;border=orange;}
     plate(dc,0,0,w,h,segment?0:6,bg,border);
-    if(selected)fill(dc,box(1,h-2,w-2,2),orange);
+    if(it.CtlID==ID_GAME_E && selected && !disabled){bg=RGB(37,64,57);fg=RGB(112,225,191);plate(dc,0,0,w,h,0,bg,fg);}
+    if(selected)fill(dc,box(1,h-2,w-2,2),it.CtlID==ID_GAME_E?fg:orange);
     if(it.CtlID==ID_PREFS){
         for(int i=0;i<3;++i){int y=10+i*5;line(dc,11,y,25,y,muted);fill(dc,box(i==1?19:15,y-2,3,5),orange);}
         words(dc,title,box(32,0,48,h),Action,white,DT_CENTER|DT_VCENTER);
+    }else if(it.CtlID==ID_GAME_PICK){
+        words(dc,title,box(11,0,w-39,h),Small,fg,DT_LEFT|DT_VCENTER|DT_END_ELLIPSIS);
+        line(dc,w-22,h/2-2,w-17,h/2+3,fg);line(dc,w-17,h/2+3,w-12,h/2-2,fg);
     }else words(dc,title,r,segment?Small:Action,selected&&disabled?muted:fg,DT_CENTER|DT_VCENTER);
     if(primary){
         int x=w-22,y=h/2;line(dc,x,y-4,x+4,y,fg,2);line(dc,x+4,y,x,y+4,fg,2);
@@ -549,7 +595,7 @@ static LRESULT CALLBACK toggleFace(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,
     fill(dc,r,canvas);plate(dc,0,0,width,63,7,panel,edge);
     fill(dc,box(0,13,3,36),on&&active?orange:edge);
     words(dc,login?L"开机自启":L"图形动画",box(16,6,width-110,26),Body,active?white:dim);
-    words(dc,login?L"登录后在托盘恢复已应用的设置":L"风扇、芯片电流与散热片热流",box(16,33,width-120,22),Small,muted);
+    words(dc,login?L"登录后在托盘恢复已应用的设置":L"风扇旋转、核心负载与芯片热流",box(16,33,width-120,22),Small,muted);
     int x=width-59;
     COLORREF rail=active&&on?RGB(136,72,45):inset;
     plate(dc,x,21,43,22,4,rail,on&&active?orange:edge);

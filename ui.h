@@ -42,3 +42,14 @@
 #define ID_TRAY_EXIT 211
 #define WM_CORE_STATE (WM_APP + 5)
 #define WM_CORE_SET (WM_APP + 6)
+#define ID_GAME_PICK 140
+#define ID_GAME_P 141
+#define ID_GAME_E 142
+#define ID_GAME_RESTORE 143
+#define ID_GAME_STATUS 144
+#define IDD_GAMES 220
+#define ID_GAME_FILTER 221
+#define ID_GAME_LIST 222
+#define ID_GAME_ALL 223
+#define ID_GAME_REFRESH 224
+#define ID_GAME_COUNT 225

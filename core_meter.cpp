@@ -7,6 +7,7 @@ bool CoreMeter::open(CoreActivity& sample) {
     auto buffer=static_cast<BYTE*>(HeapAlloc(GetProcessHeap(),0,length));
     if(!buffer)return false;
     int low=256, high=-1, physical=0, fast=0;
+    DWORD_PTR performance=0,all=0;
     if(GetLogicalProcessorInformationEx(RelationProcessorCore,
            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer),&length)) {
         for(DWORD pos=0;pos<length;){
@@ -14,12 +15,23 @@ bool CoreMeter::open(CoreActivity& sample) {
             if(!row->Size || row->Size>length-pos){physical=0;break;}
             int type=row->Processor.EfficiencyClass;
             if(type<low)low=type;
-            if(type>high){high=type;fast=0;}
+            if(type>high){high=type;fast=0;performance=0;}
             if(type==high)++fast;
+            for(unsigned g=0;g<row->Processor.GroupCount;++g){
+                const auto& group=row->Processor.GroupMask[g];
+                if(!group.Group){
+                    all|=group.Mask;
+                    if(type==high)performance|=group.Mask;
+                }
+            }
             ++physical;pos+=row->Size;
         }
     }
     bool hybrid=physical>0 && low<high;
+    if(hybrid && GetActiveProcessorGroupCount()==1){
+        sample.pMask=performance;
+        sample.eMask=all & ~performance;
+    }
     if(hybrid && physical<=CoreActivity::capacity){
         sample.performance=static_cast<BYTE>(fast);
         sample.total=static_cast<BYTE>(physical);

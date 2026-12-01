@@ -7,6 +7,7 @@ struct CoreActivity {
     static constexpr BYTE unknown=255;
     BYTE performance=0, total=0;
     BYTE busy[capacity]{};
+    DWORD_PTR pMask=0,eMask=0;
 };
 
 class CoreMeter {

@@ -2,6 +2,7 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include "preferences.h"
+#include "game_affinity.h"
 #include "firmware.h"
 #include "power.h"
 #include "appearance.h"
@@ -11,12 +12,14 @@
 // including a forced close. Only explicit commands change the hardware.
 enum Action { Release = -1, Close = -2, SleepRelease = -3, Wake = -4, Ack = -5, PowerBase = 1000, ModeBase = 2000, CoreBase = 3000 };
 enum Notice { Watching, Applied, Automatic, Hot, Stalled, ReadError, WriteError, ReleaseError, Connecting };
-struct Command { int serial, value; };
+constexpr int GameSelect=4000, GameChange=4010;
+struct Command { int serial, value; GameId game{}; };
 struct Snapshot {
     int rpm, temp, manual, serial, sampleIndex;
     Notice notice;
     HRESULT sensorError, actionError;
     PowerSample power;
+    GameState game;
     DWORD saveError, restoreError;
     bool savedPower;
 };
@@ -103,6 +106,7 @@ static int controller(bool login) {
     if (security == RPC_E_TOO_LATE) security = S_OK;
     Firmware fw;
     PackagePower power;
+    GameControl games;
     power.open();
     Profile saved=preferences::loadProfile();
     Profile todo=login ? saved : Profile{};
@@ -145,8 +149,13 @@ static int controller(bool login) {
                 }
                 power.releaseAll();
                 bool done=!s.manual || (connected && releaseFan(fw,s,Automatic));
-                if (req.value==Close && done && !power.ownsAnything()) break;
+                if (req.value==Close && games.restoreAll() && done && !power.ownsAnything()) break;
                 if (!done) { s.notice=ReleaseError; if (!connected) s.actionError=s.sensorError; }
+            } else if (req.value==GameSelect) {
+                games.select(req.game);
+            } else if (req.value>=GameChange && req.value<=GameChange+GameE) {
+                if(sameGame(req.game,games.state.id))
+                    games.apply(req.value-GameChange,power.data.activity.pMask,power.data.activity.eMask);
             } else if (req.value==Wake) {
                 if (suspended) { suspended=false; restoreUntil=now+90000; }
             } else if (!suspended) {
@@ -202,6 +211,7 @@ static int controller(bool login) {
             }
         }
         s.power = power.data;
+        games.poll();s.game=games.state;
         s.savedPower=saved.software || saved.pl1 || saved.pl2;
         // A stalled or hidden dashboard may stop reading indefinitely. One packet in
         // flight keeps WriteFile nonblocking without tying the control loop to the UI.
@@ -223,16 +233,20 @@ static int controller(bool login) {
         Sleep(250);
     }
     power.close();
+    bool gamesRestored=false;
+    for(int i=0;i<4 && !(gamesRestored=games.restoreAll());++i)Sleep(150);
+    games.close();
     fw.close();
     if (SUCCEEDED(com)) CoUninitialize();
     ReleaseMutex(lock); CloseHandle(lock);
-    return s.manual || power.ownsAnything() ? 4 : 0;
+    return s.manual || power.ownsAnything() || !gamesRestored ? 4 : 0;
 }
 
 static HANDLE child, commands, updates;
 static HWND window;
 static int wattsHistory[60];
 static Snapshot state;
+static GameChoice gameChoice;
 static int sequence, pending, history[60], historyUsed, historyPos;
 static bool closing, stopped, loginLaunch;
 static UINT taskbarCreated;
@@ -285,6 +299,28 @@ static void controls(bool valid) {
     EnableWindow(GetDlgItem(window,ID_MODE_PL2),allow && valid && hardwareOK);
     for(int id=ID_CORE_DEFAULT;id<=ID_CORE_EFFICIENCY_ONLY;++id)
         EnableWindow(GetDlgItem(window,id),allow && valid && state.power.hybrid);
+    bool masks=state.power.activity.pMask && state.power.activity.eMask;
+    bool game=allow && sameGame(gameChoice.id,state.game.id) && state.game.alive;
+    EnableWindow(GetDlgItem(window,ID_GAME_PICK),allow && masks);
+    EnableWindow(GetDlgItem(window,ID_GAME_P),game && masks);
+    EnableWindow(GetDlgItem(window,ID_GAME_E),game && masks);
+    EnableWindow(GetDlgItem(window,ID_GAME_RESTORE),game && state.game.mode!=GameFree);
+}
+static void showGame(){
+    const GameState& g=state.game;wchar_t info[144];
+    if(!gameChoice.id.pid){
+        text(ID_GAME_STATUS,state.power.activity.pMask && state.power.activity.eMask ?
+             L"选择已启动的游戏以限定核心。" : state.sampleIndex?L"需要单处理器组的混合架构 CPU。":L"正在检测可用核心组…");
+        return;
+    }
+    if(!sameGame(g.id,gameChoice.id))return;
+    if(g.error==ERROR_ACCESS_DENIED)lstrcpyW(info,L"此进程拒绝访问，无法应用限定。");
+    else if(!g.alive)lstrcpyW(info,L"进程已退出或不可用，请重新选择。");
+    else if(g.error==ERROR_CANCELLED)lstrcpyW(info,L"进程亲和性已由外部更改。");
+    else if(g.error==ERROR_NOT_SUPPORTED)lstrcpyW(info,L"进程可用核心与所选类别没有交集。");
+    else if(g.error)wsprintfW(info,L"进程设置失败（%lu），可重试。",g.error);
+    else wsprintfW(info,L"PID %lu   ·   %s",g.id.pid,g.mode==GameP?L"已限定性能核":g.mode==GameE?L"已限定能效核":L"使用原始核心范围");
+    text(ID_GAME_STATUS,info);
 }
 static void showState() {
     wchar_t buf[160];
@@ -302,6 +338,8 @@ static void showState() {
     else lstrcpyW(buf,L"— W");
     text(ID_WATTS,buf);
     if (closing || pending) return;
+    showGame();
+    appearance::gameMode(window,state.game.alive?state.game.mode:GameFree);
     appearance::setCores(window,state.power.hybrid?state.power.core:-1,&state.power.activity);
     if(state.power.coreError==ERROR_CANCELLED)text(ID_CORE_STATUS,L"已跟随新的系统电源方案。");
     else if(state.power.coreError){
@@ -309,7 +347,7 @@ static void showState() {
         text(ID_CORE_STATUS,buf);
     }else if(!state.power.hybrid)text(ID_CORE_STATUS,L"此设备的核心调度当前不可用。");
     else if(state.power.core>=PerformanceOnly)text(ID_CORE_STATUS,L"已请求限定核心，Windows 仍可能跨核调度。");
-    else text(ID_CORE_STATUS,L"每格显示一颗物理核心的占用率。");
+    else text(ID_CORE_STATUS,L"Windows 全局线程策略");
     int mode=state.power.hardware?(state.power.burst?2:1):0;
     if (shownDuty!=state.manual && state.sampleIndex) {
         shownDuty=state.manual;
@@ -379,11 +417,11 @@ static void showState() {
 }
 static void request(int value) {
     if (!commands || stopped) return;
-    Command req = {++sequence, value};
+    Command req = {++sequence, value, gameChoice.id};
     if (!sendPacket(commands, &req, sizeof(req))) return;
     pending = req.serial;
     controls(false);
-    text(value>=CoreBase?ID_CORE_STATUS:value>=PowerBase?ID_WSTATUS:ID_STATUS, value == Close ? L"正在退出…" : L"正在应用设置…");
+    text(value>=GameSelect?ID_GAME_STATUS:value>=CoreBase?ID_CORE_STATUS:value>=PowerBase?ID_WSTATUS:ID_STATUS, value == Close ? L"正在退出…" : L"正在应用设置…");
 }
 static void record(int rpm) {
     history[historyPos] = rpm;
@@ -523,6 +561,16 @@ static INT_PTR CALLBACK onDialog(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         }
         if (pending || closing || stopped || !IsWindowEnabled(GetDlgItem(hwnd,id))) return FALSE;
+        if(id==ID_GAME_PICK){
+            if(chooseGame(hwnd,child?GetProcessId(child):0,gameChoice)){
+                SetDlgItemTextW(hwnd,ID_GAME_PICK,gameChoice.name);
+                request(GameSelect);
+            }
+            return TRUE;
+        }
+        if(id==ID_GAME_P || id==ID_GAME_E || id==ID_GAME_RESTORE){
+            request(GameChange+(id==ID_GAME_P?GameP:id==ID_GAME_E?GameE:GameFree));return TRUE;
+        }
         if(id>=ID_CORE_DEFAULT && id<=ID_CORE_EFFICIENCY_ONLY){
             request(CoreBase+id-ID_CORE_DEFAULT);
             return TRUE;
