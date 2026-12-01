@@ -193,7 +193,7 @@ static const Placement items[]={
     {ID_GAME_PICK,47,699,190,33,Button,L"选择运行中的游戏"},
     {ID_GAME_P,243,699,85,33,Button,L"只跑大核"},
     {ID_GAME_E,332,699,85,33,Button,L"只跑小核"},
-    {ID_GAME_RESTORE,421,699,103,33,Button,L"恢复原范围"},
+    {ID_GAME_RESTORE,421,699,103,33,Button,L"恢复并忘记"},
     {ID_GAME_STATUS,170,667,355,23,Label,L"请选择游戏进程"}
 };
 void init(HWND w){

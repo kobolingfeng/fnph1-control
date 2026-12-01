@@ -1,105 +1,196 @@
 #include "game_affinity.h"
+#include <tlhelp32.h>
 
-bool gameIdentity(HANDLE process,GameId& id) {
-    FILETIME exitTime,kernel,user;
+bool gameIdentity(HANDLE process,GameId& id){
+    FILETIME end,kernel,user;
     id.pid=GetProcessId(process);
-    return id.pid && GetProcessTimes(process,&id.born,&exitTime,&kernel,&user);
+    return id.pid && GetProcessTimes(process,&id.born,&end,&kernel,&user);
 }
-bool sameGame(const GameId& a,const GameId& b) {
+bool sameGame(const GameId& a,const GameId& b){
     return a.pid==b.pid && CompareFileTime(&a.born,&b.born)==0;
 }
-static DWORD openVerified(const GameId& id,DWORD access,HANDLE& handle) {
-    handle=OpenProcess(access|PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,id.pid);
-    if(!handle)return GetLastError();
-    GameId actual{};
-    if(gameIdentity(handle,actual) && sameGame(id,actual) && WaitForSingleObject(handle,0)==WAIT_TIMEOUT)return 0;
-    CloseHandle(handle);handle=nullptr;return ERROR_PROCESS_ABORTED;
+namespace {
+bool running(HANDLE h){return WaitForSingleObject(h,0)==WAIT_TIMEOUT;}
+HANDLE queryProcess(DWORD pid){
+    return OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid);
 }
-void GameControl::select(GameId id) {
-    if(selected)CloseHandle(selected);
-    selected=nullptr;state={};state.id=id;
-    state.error=openVerified(id,0,selected);
-    poll();
+wchar_t* imagePath(HANDLE h){
+    for(DWORD capacity=512;capacity<=32768;capacity*=2){
+        auto path=static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(),0,capacity*sizeof(wchar_t)));
+        if(!path){SetLastError(ERROR_OUTOFMEMORY);return nullptr;}
+        DWORD chars=capacity;
+        if(QueryFullProcessImageNameW(h,0,path,&chars))return path;
+        DWORD err=GetLastError();HeapFree(GetProcessHeap(),0,path);
+        if(err!=ERROR_INSUFFICIENT_BUFFER){SetLastError(err);return nullptr;}
+    }
+    SetLastError(ERROR_FILENAME_EXCED_RANGE);return nullptr;
 }
-// Keep the original handle (and creation time) for the lifetime of each binding.
-void GameControl::collect(bool restore) {
-    for(Entry** slot=&entries;*slot;){
-        Entry* e=*slot;
-        bool current=sameGame(state.id,e->id);
-        bool finished=WaitForSingleObject(e->handle,0)==WAIT_OBJECT_0;
-        DWORD_PTR actual=0,system=0;
-        if(!finished){
-            DWORD error=0;
-            if(!GetProcessAffinityMask(e->handle,&actual,&system))error=GetLastError();
-            else if(actual!=e->applied){finished=true;error=ERROR_CANCELLED;}
-            else if(restore){
-                if(SetProcessAffinityMask(e->handle,e->original))finished=true;
-                else error=GetLastError();
-            }
-            if(current && error)state.error=error;
-        }
-        if(finished){
-            if(current)state.mode=GameFree;
-            *slot=e->next;CloseHandle(e->handle);HeapFree(GetProcessHeap(),0,e);
+bool readUser(HANDLE process,void* buf,DWORD size){
+    HANDLE token=nullptr;
+    if(!OpenProcessToken(process,TOKEN_QUERY,&token))return false;
+    DWORD used=0;BOOL ok=GetTokenInformation(token,TokenUser,buf,size,&used);
+    CloseHandle(token);return ok!=FALSE;
+}
+}
+void GameControl::open(){
+    state.loadError=rules.load();
+    if(state.loadError)rules.close();
+    selfPath=imagePath(GetCurrentProcess());
+    ProcessIdToSessionId(GetCurrentProcessId(),&session);
+    readUser(GetCurrentProcess(),&owner,sizeof(owner));
+}
+GameControl::Entry* GameControl::known(DWORD pid)const{
+    for(auto e=entries;e;e=e->next)if(e->id.pid==pid && running(e->handle))return e;
+    return nullptr;
+}
+GameControl::Entry* GameControl::track(HANDLE h,GameId id,wchar_t* path){
+    auto e=static_cast<Entry*>(HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(Entry)));
+    if(e){e->handle=h;e->id=id;e->path=path;e->retryAt=1;e->next=entries;entries=e;}
+    else{CloseHandle(h);HeapFree(GetProcessHeap(),0,path);}
+    return e;
+}
+void GameControl::select(GameId id){
+    selected=known(id.pid);state.id=id;state.error=0;state.name[0]=0;
+    if(selected && !sameGame(id,selected->id))selected=nullptr;
+    if(!selected){
+        HANDLE h=queryProcess(id.pid);GameId actual{};
+        if(!h)state.error=GetLastError();
+        else if(!gameIdentity(h,actual) || !sameGame(actual,id) || !running(h)){
+            CloseHandle(h);state.error=ERROR_PROCESS_ABORTED;
         }else{
-            if(current)state.mode=e->mode;
-            slot=&e->next;
+            wchar_t* path=imagePath(h);
+            if(!path){state.error=GetLastError();CloseHandle(h);}
+            else if(!(selected=track(h,id,path)))state.error=ERROR_OUTOFMEMORY;
         }
     }
+    refresh();
 }
-void GameControl::poll() {
-    state.alive=selected && WaitForSingleObject(selected,0)==WAIT_TIMEOUT;
-    collect(false);
-}
-void GameControl::apply(int mode,DWORD_PTR performance,DWORD_PTR efficient) {
-    state.error=0;
-    poll();
-    if(!state.alive){state.error=ERROR_PROCESS_ABORTED;return;}
-    if(state.error || mode<GameFree || mode>GameE)return;
-    Entry** slot=&entries;
-    while(*slot && !sameGame((*slot)->id,state.id))slot=&(*slot)->next;
-    Entry* e=*slot;
-    if(!e && mode==GameFree)return;
-    HANDLE process=e?e->handle:nullptr;
-    if(!e){
-        DWORD err=openVerified(state.id,PROCESS_SET_INFORMATION,process);
-        if(err){state.error=err;return;}
-    }
+DWORD GameControl::change(Entry& e,int mode,DWORD_PTR performance,DWORD_PTR efficient){
+    if(!running(e.handle)){e.mode=GameFree;return mode==GameFree?0:ERROR_PROCESS_ABORTED;}
+    if(mode==GameFree && !e.mode)return 0;
     DWORD_PTR actual=0,system=0;
-    BOOL critical=FALSE;
-    if(!IsProcessCritical(process,&critical))state.error=GetLastError();
-    else if(critical)state.error=ERROR_ACCESS_DENIED;
-    else if(!GetProcessAffinityMask(process,&actual,&system))state.error=GetLastError();
-    else if(e && actual!=e->applied){poll();state.error=ERROR_CANCELLED;return;}
-    DWORD_PTR original=e?e->original:actual;
-    DWORD_PTR mask=original & system;
-    if(mode!=GameFree)mask&=mode==GameP?performance:efficient;
-    if(!state.error && !mask)state.error=ERROR_NOT_SUPPORTED;
-    if(!state.error && !e){
-        e=static_cast<Entry*>(HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(Entry)));
-        if(!e)state.error=ERROR_OUTOFMEMORY;
+    if(!GetProcessAffinityMask(e.handle,&actual,&system))return GetLastError();
+    if(e.mode && actual!=e.applied){
+        e.mode=GameFree;e.retryAt=0;
+        return mode==GameFree?0:ERROR_CANCELLED;
     }
-    if(!state.error && !SetProcessAffinityMask(process,mask))state.error=GetLastError();
-    if(state.error){
-        if(!*slot){if(e)HeapFree(GetProcessHeap(),0,e);CloseHandle(process);}
-        return;
+    DWORD_PTR original=e.mode?e.original:actual;
+    DWORD_PTR target=original & system;
+    if(mode!=GameFree)target&=mode==GameP?performance:efficient;
+    if(!target)return ERROR_NOT_SUPPORTED;
+    // Keep the writable handle after a successful bind for teardown of this exact instance.
+    HANDLE h=e.handle;
+    if(!e.mode){
+        h=OpenProcess(PROCESS_SET_INFORMATION|PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,e.id.pid);
+        if(!h)return GetLastError();
+        GameId id{};BOOL critical=FALSE;DWORD err=0;
+        if(!gameIdentity(h,id) || !sameGame(id,e.id) || !running(h))err=ERROR_PROCESS_ABORTED;
+        else if(!IsProcessCritical(h,&critical))err=GetLastError();
+        else if(critical)err=ERROR_ACCESS_DENIED;
+        if(err){CloseHandle(h);return err;}
     }
-    state.mode=mode;
-    if(mode==GameFree){
-        *slot=e->next;CloseHandle(process);HeapFree(GetProcessHeap(),0,e);
-    }else{
-        e->id=state.id;e->original=original;e->applied=mask;e->handle=process;e->mode=mode;
-        *slot=e;
-        DWORD_PTR check=0;
-        if(!GetProcessAffinityMask(process,&check,&system))state.error=GetLastError();
-        else if(check!=mask){state.error=ERROR_CANCELLED;poll();}
+    if(!SetProcessAffinityMask(h,target)){
+        DWORD err=GetLastError();if(h!=e.handle)CloseHandle(h);return err;
+    }
+    if(h!=e.handle){CloseHandle(e.handle);e.handle=h;}
+    e.mode=mode;e.original=original;e.applied=target;e.retryAt=0;
+    if(!GetProcessAffinityMask(h,&actual,&system))return GetLastError();
+    if(actual!=target){e.mode=GameFree;return ERROR_CANCELLED;}
+    return 0;
+}
+void GameControl::apply(int mode,DWORD_PTR performance,DWORD_PTR efficient){
+    if(!selected || mode<GameFree || mode>GameE)return;
+    auto& current=*selected;
+    current.error=current.saveError=0;current.retryAt=0;
+    if(mode!=GameFree){
+        current.error=change(current,mode,performance,efficient);
+        if(current.error){refresh();return;}
+    }
+    current.saveError=state.loadError?state.loadError:rules.set(current.path,mode);
+    if(!current.saveError || mode==GameFree){
+        // A preference belongs to the game. Update its other live instances as well.
+        for(auto e=entries;e;e=e->next){
+            if((e==selected && mode!=GameFree) || !sameGamePath(e->path,current.path))continue;
+            if(!running(e->handle)){e->mode=GameFree;continue;}
+            e->saveError=current.saveError;
+            e->error=change(*e,mode,performance,efficient);
+            e->retryAt=e->error && e->error!=ERROR_CANCELLED && mode!=GameFree?GetTickCount64()+15000:0;
+        }
+        nextScan=0;
+    }
+    refresh();
+}
+void GameControl::scan(DWORD_PTR performance,DWORD_PTR efficient){
+    if(!selfPath || !owner.token.User.Sid)return;
+    HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
+    if(snap==INVALID_HANDLE_VALUE)return;
+    PROCESSENTRY32W row{};row.dwSize=sizeof(row);
+    ULONGLONG now=GetTickCount64();
+    if(Process32FirstW(snap,&row))do{
+        DWORD pid=row.th32ProcessID,group;
+        if(!rules.possible(row.szExeFile) || !ProcessIdToSessionId(pid,&group) || group!=session)continue;
+        auto e=known(pid);
+        if(e && (!e->retryAt || now<e->retryAt))continue;
+        if(!e){
+            HANDLE h=queryProcess(pid);if(!h)continue;
+            wchar_t* path=imagePath(h);
+            User user{};GameId id{};
+            if(!path || !rules.mode(path) || sameGamePath(path,selfPath) || !gameIdentity(h,id) ||
+               !readUser(h,&user,sizeof(user)) || !EqualSid(owner.token.User.Sid,user.token.User.Sid)){
+                if(path)HeapFree(GetProcessHeap(),0,path);
+                CloseHandle(h);continue;
+            }
+            e=track(h,id,path);if(!e)continue;
+        }
+        int mode=rules.mode(e->path);
+        if(!mode){e->retryAt=0;continue;}
+        e->error=change(*e,mode,performance,efficient);
+        e->retryAt=e->error && e->error!=ERROR_CANCELLED?now+15000:0;
+        if(!selected || (!running(selected->handle) && sameGamePath(selected->path,e->path)))selected=e;
+    }while(Process32NextW(snap,&row));
+    CloseHandle(snap);
+}
+void GameControl::refresh(){
+    state.mode=state.remembered=GameFree;state.saveError=0;state.alive=false;
+    state.rules=rules.count;
+    for(Entry** slot=&entries;*slot;){
+        auto e=*slot;bool alive=running(e->handle);
+        if(!alive)e->mode=GameFree;
+        if(e!=selected && (!alive || (!e->mode && !rules.mode(e->path)))){
+            *slot=e->next;CloseHandle(e->handle);HeapFree(GetProcessHeap(),0,e->path);
+            HeapFree(GetProcessHeap(),0,e);continue;
+        }
+        if(e->mode){
+            DWORD_PTR actual=0,system=0;
+            if(GetProcessAffinityMask(e->handle,&actual,&system) && actual!=e->applied){
+                e->error=ERROR_CANCELLED;e->mode=GameFree;e->retryAt=0;
+            }
+        }
+        if(e==selected){
+            state.id=e->id;state.remembered=rules.mode(e->path);state.mode=e->mode;
+            state.error=e->error;state.saveError=e->saveError;state.alive=alive;
+            lstrcpynW(state.name,gameFileName(e->path),ARRAYSIZE(state.name));
+        }
+        slot=&e->next;
     }
 }
-bool GameControl::restoreAll() {
-    collect(true);
-    if(entries && !state.error)state.error=ERROR_WRITE_FAULT;
-    return !entries;
+void GameControl::poll(DWORD_PTR performance,DWORD_PTR efficient){
+    ULONGLONG now=GetTickCount64();
+    if(rules.count && performance && efficient && now>=nextScan){
+        nextScan=now+1500;scan(performance,efficient);
+    }
+    refresh();
 }
-void GameControl::close() {
-    if(selected)CloseHandle(selected);
+bool GameControl::restoreAll(){
+    bool ok=true;
+    for(auto e=entries;e;e=e->next)if(e->mode){
+        e->error=change(*e,GameFree,0,0);if(e->error && e->mode)ok=false;
+    }
+    refresh();return ok;
+}
+void GameControl::close(){
+    while(entries){auto e=entries;entries=e->next;CloseHandle(e->handle);
+        HeapFree(GetProcessHeap(),0,e->path);HeapFree(GetProcessHeap(),0,e);}
+    if(selfPath)HeapFree(GetProcessHeap(),0,selfPath);
+    rules.close();
 }

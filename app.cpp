@@ -88,7 +88,7 @@ static void restoreReady(Profile& todo, Snapshot& s, Firmware& fw, PackagePower&
 static int controller(bool login) {
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE), out = GetStdHandle(STD_OUTPUT_HANDLE);
     if (GetFileType(in) != FILE_TYPE_PIPE || GetFileType(out) != FILE_TYPE_PIPE) return 2;
-    Snapshot s = {};
+    static Snapshot s{};
     s.rpm = s.temp = -1;
     s.notice = Connecting;
     HANDLE lock = CreateMutexW(nullptr, FALSE, L"Global\\FNPH1.Fan.HardwareSession.1");
@@ -108,6 +108,7 @@ static int controller(bool login) {
     PackagePower power;
     GameControl games;
     power.open();
+    games.open();
     Profile saved=preferences::loadProfile();
     Profile todo=login ? saved : Profile{};
     bool connected=false, suspended=false, outstanding=false;
@@ -211,7 +212,9 @@ static int controller(bool login) {
             }
         }
         s.power = power.data;
-        games.poll();s.game=games.state;
+        bool watchGames=!suspended && !(command && req.value==Close);
+        games.poll(watchGames?power.data.activity.pMask:0,watchGames?power.data.activity.eMask:0);
+        s.game=games.state;
         s.savedPower=saved.software || saved.pl1 || saved.pl2;
         // A stalled or hidden dashboard may stop reading indefinitely. One packet in
         // flight keeps WriteFile nonblocking without tying the control loop to the UI.
@@ -304,22 +307,29 @@ static void controls(bool valid) {
     EnableWindow(GetDlgItem(window,ID_GAME_PICK),allow && masks);
     EnableWindow(GetDlgItem(window,ID_GAME_P),game && masks);
     EnableWindow(GetDlgItem(window,ID_GAME_E),game && masks);
-    EnableWindow(GetDlgItem(window,ID_GAME_RESTORE),game && state.game.mode!=GameFree);
+    EnableWindow(GetDlgItem(window,ID_GAME_RESTORE),allow && (state.game.mode!=GameFree || state.game.remembered!=GameFree));
 }
 static void showGame(){
     const GameState& g=state.game;wchar_t info[144];
-    if(!gameChoice.id.pid){
-        text(ID_GAME_STATUS,state.power.activity.pMask && state.power.activity.eMask ?
-             L"选择已启动的游戏以限定核心。" : state.sampleIndex?L"需要单处理器组的混合架构 CPU。":L"正在检测可用核心组…");
-        return;
+    if(g.id.pid && !sameGame(g.id,gameChoice.id)){
+        gameChoice.id=g.id;
+        lstrcpynW(gameChoice.name,g.name,ARRAYSIZE(gameChoice.name));
+        if(*g.name)SetDlgItemTextW(window,ID_GAME_PICK,g.name);
     }
-    if(!sameGame(g.id,gameChoice.id))return;
-    if(g.error==ERROR_ACCESS_DENIED)lstrcpyW(info,L"此进程拒绝访问，无法应用限定。");
-    else if(!g.alive)lstrcpyW(info,L"进程已退出或不可用，请重新选择。");
-    else if(g.error==ERROR_CANCELLED)lstrcpyW(info,L"进程亲和性已由外部更改。");
+    if(!g.id.pid){
+        if(g.loadError)wsprintfW(info,L"读取游戏记忆失败（%lu）。",g.loadError);
+        else if(g.rules)wsprintfW(info,L"已记住 %u 个游戏 · 等待游戏启动",g.rules);
+        else lstrcpyW(info,state.power.activity.pMask && state.power.activity.eMask ?
+            L"选择游戏后，核心设置将自动记住。" : state.sampleIndex?L"需要单处理器组的混合架构 CPU。":L"正在检测可用核心组…");
+    }else if(g.saveError)wsprintfW(info,g.mode?L"本次已限定，保存失败（%lu）。":L"本次已恢复，忘记失败（%lu）。",g.saveError);
+    else if(!g.alive && g.remembered)wsprintfW(info,L"已记住%s · 等待游戏重启",g.remembered==GameP?L"大核":L"小核");
+    else if(g.error==ERROR_ACCESS_DENIED)lstrcpyW(info,L"此进程拒绝访问，无法应用限定。");
+    else if(!g.alive)lstrcpyW(info,L"进程已退出，可选择其他游戏。");
+    else if(g.error==ERROR_CANCELLED)lstrcpyW(info,L"亲和性已由外部更改，保留当前设置。");
     else if(g.error==ERROR_NOT_SUPPORTED)lstrcpyW(info,L"进程可用核心与所选类别没有交集。");
     else if(g.error)wsprintfW(info,L"进程设置失败（%lu），可重试。",g.error);
-    else wsprintfW(info,L"PID %lu   ·   %s",g.id.pid,g.mode==GameP?L"已限定性能核":g.mode==GameE?L"已限定能效核":L"使用原始核心范围");
+    else wsprintfW(info,L"PID %lu  ·  %s%s",g.id.pid,g.mode==GameP?L"已限定性能核":g.mode==GameE?L"已限定能效核":L"使用原始核心范围",
+                   g.remembered?L" · 已记住":L"");
     text(ID_GAME_STATUS,info);
 }
 static void showState() {
@@ -562,7 +572,10 @@ static INT_PTR CALLBACK onDialog(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (pending || closing || stopped || !IsWindowEnabled(GetDlgItem(hwnd,id))) return FALSE;
         if(id==ID_GAME_PICK){
-            if(chooseGame(hwnd,child?GetProcessId(child):0,gameChoice)){
+            GameChoice choice=gameChoice;
+            if(chooseGame(hwnd,child?GetProcessId(child):0,choice) &&
+               (!sameGame(choice.id,state.game.id) || !state.game.alive)){
+                gameChoice=choice;
                 SetDlgItemTextW(hwnd,ID_GAME_PICK,gameChoice.name);
                 request(GameSelect);
             }
