@@ -22,27 +22,8 @@ DWORD activePlan(GUID& id) {
 }
 }
 bool SessionPlan::supportsScheduling() const {
-    DWORD size = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore,nullptr,&size);
-    if (!size) return false;
-    auto buf = static_cast<BYTE*>(HeapAlloc(GetProcessHeap(),0,size));
-    if (!buf) return false;
-    bool hybrid = false;
-    if (GetLogicalProcessorInformationEx(RelationProcessorCore,
-            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf),&size)) {
-        int first = -1;
-        for (DWORD pos = 0; pos < size;) {
-            auto row = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf+pos);
-            if (!row->Size || row->Size > size-pos) break;
-            int type = row->Processor.EfficiencyClass;
-            if (first < 0) first = type;
-            if (type != first) { hybrid = true; break; }
-            pos += row->Size;
-        }
-    }
-    HeapFree(GetProcessHeap(),0,buf);
     GUID base{};
-    if (!hybrid || activePlan(base)) return false;
+    if (activePlan(base)) return false;
     DWORD value;
     for (const GUID& id : policies)
         if (PowerReadACValueIndex(nullptr,&base,&processor,&id,&value) ||

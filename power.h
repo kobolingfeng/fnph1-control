@@ -3,6 +3,7 @@
 #include <pdh.h>
 #include "package_limit.h"
 #include "session_plan.h"
+#include "core_meter.h"
 
 constexpr int MIN_WATTS = 10, MAX_WATTS = 50;
 
@@ -17,11 +18,13 @@ struct PowerSample {
     bool hybrid = false;
     int core = 0;
     DWORD coreError = 0;
+    CoreActivity activity;
 };
 class PackagePower {
     PDH_HQUERY query = nullptr;
     PDH_HCOUNTER counter = nullptr;
     SessionPlan plan;
+    CoreMeter cores;
     ULONGLONG lastReading = 0, lastChange = 0, lastProbe = 0;
     int average = -1;
     PackageLimit limits;

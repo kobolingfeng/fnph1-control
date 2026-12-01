@@ -5,6 +5,7 @@
 #include <sddl.h>
 #include <aclapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 
 namespace preferences {
 constexpr wchar_t key[]=L"Software\\FEVM\\FNPH1 Console";
@@ -47,6 +48,52 @@ struct Local {
     ~Local(){if(p)LocalFree(p);}
 };
 static HRESULT lastError(){return HRESULT_FROM_WIN32(GetLastError());}
+static HRESULT makeDesktopLink(const wchar_t* desktop){
+    static wchar_t exe[32768],destination[32768],temp[32768];
+    constexpr wchar_t name[]=L"\\FNPH1 设备控制台.lnk";
+    if(lstrlenW(desktop)+50>=static_cast<int>(ARRAYSIZE(temp)))return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+    lstrcpyW(destination,desktop);lstrcatW(destination,name);
+    // A user-created link with the same name takes precedence.
+    if(GetFileAttributesW(destination)!=INVALID_FILE_ATTRIBUTES)return S_FALSE;
+    DWORD len=GetModuleFileNameW(nullptr,exe,ARRAYSIZE(exe));
+    if(!len || len>=ARRAYSIZE(exe))return lastError();
+    Com<IShellLinkW> link;
+    HRESULT hr=CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_IShellLinkW,reinterpret_cast<void**>(&link.p));
+    if(SUCCEEDED(hr))hr=link->SetPath(exe);
+    if(SUCCEEDED(hr))hr=link->SetIconLocation(exe,0);
+    if(SUCCEEDED(hr))hr=link->SetDescription(L"FNPH1 风扇、功耗及核心调度控制台");
+    Com<IPersistStream> persist;
+    if(SUCCEEDED(hr))hr=link->QueryInterface(IID_IPersistStream,reinterpret_cast<void**>(&persist.p));
+    GUID id{};wchar_t guid[40];
+    if(SUCCEEDED(hr))hr=CoCreateGuid(&id);
+    if(FAILED(hr))return hr;
+    StringFromGUID2(id,guid,ARRAYSIZE(guid));
+    lstrcpyW(temp,desktop);lstrcatW(temp,L"\\");lstrcatW(temp,guid);lstrcatW(temp,L".tmp");
+    {
+        Com<IStream> stream;
+        hr=SHCreateStreamOnFileEx(temp,STGM_WRITE|STGM_SHARE_EXCLUSIVE|STGM_FAILIFTHERE,FILE_ATTRIBUTE_NORMAL,TRUE,nullptr,&stream.p);
+        if(FAILED(hr))return hr;
+        hr=persist->Save(stream.p,TRUE);
+        if(SUCCEEDED(hr))hr=stream->Commit(STGC_DEFAULT);
+    }
+    if(SUCCEEDED(hr) && !MoveFileExW(temp,destination,MOVEFILE_WRITE_THROUGH))hr=lastError();
+    if(FAILED(hr))DeleteFileW(temp);
+    return hr;
+}
+static DWORD WINAPI createDesktopShortcut(void*){
+    HRESULT init=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    if(FAILED(init))return 0;
+    PWSTR desktop=nullptr;
+    if(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop,0,nullptr,&desktop))){
+        if(SUCCEEDED(makeDesktopLink(desktop))){
+            DWORD done=1;
+            RegSetKeyValueW(HKEY_CURRENT_USER,key,L"DesktopShortcutCreated",REG_DWORD,&done,sizeof(done));
+        }
+        CoTaskMemFree(desktop);
+    }
+    CoUninitialize();
+    return 0;
+}
 static HRESULT accountSid(HANDLE process,Local& sid){
     HANDLE token=nullptr;
     if(!OpenProcessToken(process,TOKEN_QUERY,&token))return lastError();
@@ -212,5 +259,11 @@ HRESULT startup(int action,bool& enabled){
     HRESULT init=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     if(FAILED(init)&&init!=RPC_E_CHANGED_MODE)return init;
     HRESULT hr=configure(action,enabled);if(SUCCEEDED(init))CoUninitialize();return hr;
+}
+void firstRunShortcut(){
+    DWORD done=0,n=sizeof(done);
+    if(!RegGetValueW(HKEY_CURRENT_USER,key,L"DesktopShortcutCreated",RRF_RT_REG_DWORD,nullptr,&done,&n) && done)return;
+    HANDLE thread=CreateThread(nullptr,0,createDesktopShortcut,nullptr,0,nullptr);
+    if(thread)CloseHandle(thread);
 }
 }

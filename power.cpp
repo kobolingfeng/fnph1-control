@@ -6,7 +6,7 @@ static int bound(int n, int low, int high) { return n < low ? low : (n > high ? 
 
 void PackagePower::open() {
     data.error = plan.recover();
-    data.hybrid = plan.supportsScheduling();
+    data.hybrid = cores.open(data.activity) && plan.supportsScheduling();
     openMeter();
     lastProbe=GetTickCount64();
     limits.open();
@@ -93,6 +93,7 @@ void PackagePower::poll() {
     ULONGLONG now = GetTickCount64();
     if (lastReading && now-lastReading < 800) return;
     lastReading = now;
+    cores.poll(data.activity);
     PDH_FMT_COUNTERVALUE v{};
     data.mw = -1;
     if (counter && PdhCollectQueryData(query) == ERROR_SUCCESS &&
@@ -140,6 +141,7 @@ void PackagePower::poll() {
     }
 }
 void PackagePower::close() {
+    cores.close();
     limits.close();
     if (query) PdhCloseQuery(query);
 }

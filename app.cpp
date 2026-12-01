@@ -283,6 +283,8 @@ static void controls(bool valid) {
     EnableWindow(GetDlgItem(window,ID_MODE_SOFTWARE),allow && valid);
     EnableWindow(GetDlgItem(window,ID_MODE_PL1),allow && valid && hardwareOK);
     EnableWindow(GetDlgItem(window,ID_MODE_PL2),allow && valid && hardwareOK);
+    for(int id=ID_CORE_DEFAULT;id<=ID_CORE_EFFICIENCY_ONLY;++id)
+        EnableWindow(GetDlgItem(window,id),allow && valid && state.power.hybrid);
 }
 static void showState() {
     wchar_t buf[160];
@@ -300,6 +302,14 @@ static void showState() {
     else lstrcpyW(buf,L"— W");
     text(ID_WATTS,buf);
     if (closing || pending) return;
+    appearance::setCores(window,state.power.hybrid?state.power.core:-1,&state.power.activity);
+    if(state.power.coreError==ERROR_CANCELLED)text(ID_CORE_STATUS,L"已跟随新的系统电源方案。");
+    else if(state.power.coreError){
+        wsprintfW(buf,L"调度策略应用失败（%08X）。",state.power.coreError);
+        text(ID_CORE_STATUS,buf);
+    }else if(!state.power.hybrid)text(ID_CORE_STATUS,L"此设备的核心调度当前不可用。");
+    else if(state.power.core>=PerformanceOnly)text(ID_CORE_STATUS,L"已请求限定核心，Windows 仍可能跨核调度。");
+    else text(ID_CORE_STATUS,L"每格显示一颗物理核心的占用率。");
     int mode=state.power.hardware?(state.power.burst?2:1):0;
     if (shownDuty!=state.manual && state.sampleIndex) {
         shownDuty=state.manual;
@@ -373,7 +383,7 @@ static void request(int value) {
     if (!sendPacket(commands, &req, sizeof(req))) return;
     pending = req.serial;
     controls(false);
-    text(value>=PowerBase?ID_WSTATUS:ID_STATUS, value == Close ? L"正在退出…" : L"正在应用设置…");
+    text(value>=CoreBase?ID_CORE_STATUS:value>=PowerBase?ID_WSTATUS:ID_STATUS, value == Close ? L"正在退出…" : L"正在应用设置…");
 }
 static void record(int rpm) {
     history[historyPos] = rpm;
@@ -401,6 +411,7 @@ static void poll() {
     ULONGLONG now = GetTickCount64();
     if (lastUpdate && now - lastUpdate > 4500 && !pending && !closing) {
         state.rpm = state.temp = state.power.mw = -1; controls(false);
+        appearance::setCores(window,-1,nullptr);text(ID_CORE_STATUS,L"等待控制器更新…");
         text(ID_LIVE,L"等待数据");
         text(ID_WATTS,L"— W");
         text(ID_RPM, L"— RPM"); text(ID_TEMP, L"— °C");
@@ -412,6 +423,7 @@ static void poll() {
     if (child && WaitForSingleObject(child, 0) == WAIT_OBJECT_0) {
         DWORD code = 1; GetExitCodeProcess(child, &code);
         CloseHandle(child); child = nullptr; stopped = true; controls(false);
+        appearance::setCores(window,-1,nullptr);text(ID_CORE_STATUS,L"控制器已断开。");
         if (closing && code == 0) { DestroyWindow(window); return; }
         state.rpm = state.temp = -1;
         text(ID_RPM, L"— RPM"); text(ID_TEMP, L"— °C"); text(ID_MODE, L"已断开");text(ID_LIVE,L"已断开");
@@ -478,6 +490,7 @@ static INT_PTR CALLBACK onDialog(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return TRUE;
     }
     case WM_APP + 1:
+        preferences::firstRunShortcut();
         if (startController()) SetTimer(hwnd, 1, 100, nullptr);
         else { stopped = true; text(ID_LIVE,L"已断开");text(ID_MODE,L"已断开"); text(ID_STATUS,L"无法启动控制进程，请重新打开应用。"); }
         return TRUE;
@@ -510,6 +523,10 @@ static INT_PTR CALLBACK onDialog(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return TRUE;
         }
         if (pending || closing || stopped || !IsWindowEnabled(GetDlgItem(hwnd,id))) return FALSE;
+        if(id>=ID_CORE_DEFAULT && id<=ID_CORE_EFFICIENCY_ONLY){
+            request(CoreBase+id-ID_CORE_DEFAULT);
+            return TRUE;
+        }
         switch(id) {
         case ID_APPLY: request(static_cast<int>(SendDlgItemMessageW(hwnd,ID_SLIDER,TBM_GETPOS,0,0)));return TRUE;
         case ID_WAPPLY: request(PowerBase+static_cast<int>(SendDlgItemMessageW(hwnd,ID_WSLIDER,TBM_GETPOS,0,0)));return TRUE;

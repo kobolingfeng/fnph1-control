@@ -26,6 +26,8 @@
 #define ID_PREFS 135
 #define ID_CHIP 136
 #define ID_SINK 137
+#define ID_CORE_GRAPH 138
+#define ID_CORE_STATUS 139
 #define IDD_SETTINGS 200
 #define ID_EFFECTS 201
 #define ID_STARTUP 202

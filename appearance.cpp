@@ -9,7 +9,7 @@ namespace appearance {
 constexpr COLORREF canvas=RGB(17,20,23),panel=RGB(30,34,37),hero=RGB(35,39,42),
     edge=RGB(64,69,72),muted=RGB(173,181,183),white=RGB(244,243,237),orange=RGB(255,111,61),
     green=RGB(149,216,172),dim=RGB(120,129,132),inset=RGB(23,27,30);
-constexpr int width=960,height=574;
+constexpr int width=960,height=704;
 enum Face {Body,Small,Mono,Section,Brand,Rpm,Watts,Temp,Target,Unit,Action,FaceCount};
 static HFONT fonts[FaceCount];
 static HBRUSH panelBrush,heroBrush,canvasBrush;
@@ -17,6 +17,9 @@ static RotorImage rotor;
 static int measuredRpm,packageMw=-1,cpuCelsius=-1;
 static bool effects;
 static double flow,heatPhase;
+static CoreActivity coreActivity;
+static int homeCore=-1, groupLoad[2]={-1,-1};
+static double corePhase[2];
 static ULONGLONG lastGaugeFrame;
 static double turns,visualRpm;
 static UINT_PTR frameTimer;
@@ -81,6 +84,10 @@ void background(HWND w,HDC dc){
     plate(dc,24,79,577,237,16,hero,edge);
     plate(dc,615,79,321,141,13,panel,edge);plate(dc,615,232,321,84,13,panel,edge);
     plate(dc,24,331,449,224,13,panel,edge);plate(dc,487,331,449,224,13,panel,edge);
+    plate(dc,24,569,912,116,13,panel,edge);
+    fill(dc,box(47,587,3,16),orange);
+    words(dc,L"核心调度",box(59,579,130,32),Section,white);
+    line(dc,552,584,552,669,edge);
     fill(dc,box(46,103,3,14),orange);
     words(dc,L"散热风扇",box(59,96,130,26),Section,white);
     words(dc,L"转速趋势",box(47,222,120,18),Small,muted);
@@ -170,7 +177,14 @@ static const Placement items[]={
     {ID_SLIDER,508,428,406,26,Slider,L"风扇目标占空比"},
     {ID_APPLY,511,477,237,36,Button,L"应用转速"},
     {ID_AUTO,756,477,155,36,Button,L"恢复自动"},
-    {ID_STATUS,511,521,402,27,Label,L"正在连接风扇…"}
+    {ID_STATUS,511,521,402,27,Label,L"正在连接风扇…"},
+    {ID_CORE_DEFAULT,47,617,93,32,Button,L"跟随系统"},
+    {ID_CORE_PERFORMANCE,143,617,93,32,Button,L"优先性能核"},
+    {ID_CORE_EFFICIENCY,239,617,93,32,Button,L"优先能效核"},
+    {ID_CORE_PERFORMANCE_ONLY,335,617,93,32,Button,L"仅性能核"},
+    {ID_CORE_EFFICIENCY_ONLY,431,617,93,32,Button,L"仅能效核"},
+    {ID_CORE_STATUS,47,652,480,25,Label,L"正在读取调度策略…"},
+    {ID_CORE_GRAPH,567,581,349,88,Metric,L"性能核与能效核实时占用率"}
 };
 void init(HWND w){
     effects=preferences::animations();
@@ -234,7 +248,7 @@ void setReadings(HWND w,int rpm,int mw,int temp){
         InvalidateRect(GetDlgItem(w,ID_ROTOR),nullptr,FALSE);
     }
     measuredRpm=rpm>0?rpm:0;
-    bool active=effects && (measuredRpm>0||packageMw>0||cpuCelsius>0) && IsWindowVisible(w) && !IsIconic(w);
+    bool active=effects && (measuredRpm>0||packageMw>0||cpuCelsius>0||groupLoad[0]>0||groupLoad[1]>0) && IsWindowVisible(w) && !IsIconic(w);
     if(active && !frameTimer && frequency.QuadPart){
         QueryPerformanceCounter(&previousFrame);visualRpm=animationSpeed(measuredRpm);
         frameTimer=SetTimer(w,rotorTimerId,15,nullptr);
@@ -258,26 +272,77 @@ void animateRotor(HWND w){
     }
     if(packageMw>0){flow+=dt*(0.45+(packageMw>60000?60000:packageMw)/24000.0);flow-=static_cast<unsigned>(flow);}
     if(cpuCelsius>0){heatPhase+=dt*(0.35+cpuCelsius/115.0);heatPhase-=static_cast<unsigned>(heatPhase);}
+    for(int i=0;i<2;++i)if(groupLoad[i]>0){
+        corePhase[i]+=dt*(0.45+groupLoad[i]/52.0);
+        corePhase[i]-=static_cast<unsigned>(corePhase[i]);
+    }
     ULONGLONG ms=GetTickCount64();
     if(ms-lastGaugeFrame>=65){
         lastGaugeFrame=ms;
         if(packageMw>0)InvalidateRect(GetDlgItem(w,ID_CHIP),nullptr,FALSE);
         if(cpuCelsius>0)InvalidateRect(GetDlgItem(w,ID_SINK),nullptr,FALSE);
+        if(groupLoad[0]>0 || groupLoad[1]>0)InvalidateRect(GetDlgItem(w,ID_CORE_GRAPH),nullptr,FALSE);
     }
 }
 // Small instrument faces share an off-screen surface. The timer redraws only their rectangles.
 static HDC gaugeDC;
 static HBITMAP gaugeBitmap;
 static HGDIOBJ oldGaugeBitmap;
+void setCores(HWND w,int value,const CoreActivity* sample){
+    if(homeCore!=value){
+        homeCore=value;
+        for(int id=ID_CORE_DEFAULT;id<=ID_CORE_EFFICIENCY_ONLY;++id)InvalidateRect(GetDlgItem(w,id),nullptr,FALSE);
+    }
+    if(!sample && !coreActivity.total)return;
+    coreActivity=sample?*sample:CoreActivity{};
+    for(int row=0;row<2;++row){
+        int first=row?coreActivity.performance:0,end=row?coreActivity.total:coreActivity.performance;
+        int sum=0,valid=0;
+        for(int i=first;i<end;++i)if(coreActivity.busy[i]!=CoreActivity::unknown){sum+=coreActivity.busy[i];++valid;}
+        groupLoad[row]=valid && valid==end-first?(sum+valid/2)/valid:-1;
+    }
+    InvalidateRect(GetDlgItem(w,ID_CORE_GRAPH),nullptr,FALSE);
+}
+static void coreGraph(HDC dc){
+    for(int row=0;row<2;++row){
+        int y=4+row*43, first=row?coreActivity.performance:0;
+        int count=row?coreActivity.total-first:coreActivity.performance;
+        COLORREF color=row?RGB(106,207,182):RGB(255,133,76);
+        COLORREF low=row?RGB(43,67,65):RGB(72,53,46);
+        wchar_t title[32],value[16];
+        if(count)wsprintfW(title,L"%s ×%d",row?L"能效核":L"性能核",count);
+        else lstrcpyW(title,row?L"能效核":L"性能核");
+        if(groupLoad[row]>=0)wsprintfW(value,L"%d%%",groupLoad[row]);else lstrcpyW(value,L"—");
+        words(dc,title,box(1,y,112,18),Small,color);
+        words(dc,value,box(276,y,68,18),Mono,white,DT_RIGHT|DT_VCENTER);
+        line(dc,112,y+10,265,y+10,edge);
+        if(!count){fill(dc,box(1,y+23,343,12),inset);continue;}
+        for(int n=0;n<count;++n){
+            int x=1+n*344/count, width=(n+1)*344/count-n*344/count-2;
+            int busy=coreActivity.busy[first+n];
+            fill(dc,box(x,y+22,width,13),busy==CoreActivity::unknown?inset:low);
+            if(busy<=100 && busy>0){
+                int length=(width*busy+99)/100;
+                fill(dc,box(x,y+22,length,13),color);
+                if(effects){
+                    double phase=corePhase[row]+n*0.17;phase-=static_cast<int>(phase);
+                    int spot=static_cast<int>(phase*(width-1));
+                    fill(dc,box(x+spot,y+22,1,13),RGB(235,239,226));
+                }
+            }
+        }
+    }
+}
 static void instrument(const DRAWITEMSTRUCT& item){
     HDC out=item.hDC;RECT r=item.rcItem;
     if(!gaugeDC){
-        gaugeDC=CreateCompatibleDC(out);gaugeBitmap=CreateCompatibleBitmap(out,px(153),px(70));
+        gaugeDC=CreateCompatibleDC(out);gaugeBitmap=CreateCompatibleBitmap(out,px(350)+1,px(88)+1);
         if(gaugeDC&&gaugeBitmap)oldGaugeBitmap=SelectObject(gaugeDC,gaugeBitmap);
     }
     HDC dc=oldGaugeBitmap?gaugeDC:out;
     fill(dc,r,panel);
-    if(item.CtlID==ID_CHIP){
+    if(item.CtlID==ID_CORE_GRAPH)coreGraph(dc);
+    else if(item.CtlID==ID_CHIP){
         // A die on a routed PCB: the lit traces and core cells follow actual package power.
         int level=packageMw<0?0:MulDiv(packageMw,16,50000);
         if(level>16)level=16;
@@ -392,7 +457,7 @@ static void metric(const DRAWITEMSTRUCT& it,const wchar_t* value){
 }
 static int displayedCore=-1;
 bool control(const DRAWITEMSTRUCT& it){
-    if(it.CtlID==ID_CHIP||it.CtlID==ID_SINK){instrument(it);return true;}
+    if(it.CtlID==ID_CHIP||it.CtlID==ID_SINK||it.CtlID==ID_CORE_GRAPH){instrument(it);return true;}
     if(it.CtlID==ID_ROTOR){
         unsigned phase=static_cast<unsigned>(turns*65536.0)&65535;
         // The painted tip sweeps this angle in 100 ms at the current visual speed.
@@ -407,7 +472,8 @@ bool control(const DRAWITEMSTRUCT& it){
     bool segment=it.CtlID>=ID_MODE_SOFTWARE&&it.CtlID<=ID_MODE_PL2;
     bool selected=segment&&static_cast<int>(it.CtlID)==ID_MODE_SOFTWARE+mode;
     if (it.CtlID>=ID_CORE_DEFAULT && it.CtlID<=ID_CORE_EFFICIENCY_ONLY) {
-        segment=true; selected=static_cast<int>(it.CtlID)==ID_CORE_DEFAULT+displayedCore;
+        int active=GetDlgItem(GetParent(it.hwndItem),ID_CORE_GRAPH)?homeCore:displayedCore;
+        segment=true; selected=active>=0 && static_cast<int>(it.CtlID)==ID_CORE_DEFAULT+active;
     }
     bool disabled=it.itemState&ODS_DISABLED,held=it.itemState&ODS_SELECTED,hot=it.hwndItem==hovered;
     bool primary=it.CtlID==ID_APPLY||it.CtlID==ID_WAPPLY,power=it.CtlID==ID_WAPPLY;
@@ -464,6 +530,7 @@ static void applyEffects(HWND w,bool enabled){
     InvalidateRect(GetDlgItem(w,ID_ROTOR),nullptr,FALSE);
     InvalidateRect(GetDlgItem(w,ID_CHIP),nullptr,FALSE);
     InvalidateRect(GetDlgItem(w,ID_SINK),nullptr,FALSE);
+    InvalidateRect(GetDlgItem(w,ID_CORE_GRAPH),nullptr,FALSE);
 }
 static LRESULT CALLBACK toggleFace(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR){
     if(msg==WM_ERASEBKGND)return TRUE;
